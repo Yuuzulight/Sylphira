@@ -1,0 +1,10 @@
+/target
+
+# Proprietary runtimes never get committed (docs/adr/0005).
+Live2DCubismCore*
+*Live2DCubismCore*
+**/CubismSdk*/
+**/spine-runtimes/
+
+# Local avatars for trying things out.
+/avatars/

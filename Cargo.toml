@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/sylphira"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+# 1.88: let-chains (`if let ... &&`) and slice::as_chunks.
+rust-version = "1.88"
+# Nothing goes to crates.io until the licence is chosen.
+publish = false
+
+[profile.release]
+debug = "line-tables-only"
