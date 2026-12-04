@@ -19,7 +19,7 @@ If you change `crates/sylphira-ffi`, regenerate its C header and commit it
 (CI fails if it's stale):
 
 ```
-cargo install cbindgen --locked
+cargo install cbindgen --locked --version 0.29.4
 cbindgen --config crates/sylphira-ffi/cbindgen.toml --crate sylphira-ffi --output crates/sylphira-ffi/include/sylphira.h
 ```
 
