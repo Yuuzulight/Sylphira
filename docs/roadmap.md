@@ -37,4 +37,5 @@ avatars on the CPU, a benchmark with real numbers, docs and CI config.
 ## Before going public
 
 - Trademark check beyond the US register.
-- Create the GitHub repo, enable CI, open the backlog as issues.
+- Set up a private way to report security problems (SECURITY.md).
+- Make the repo public.
