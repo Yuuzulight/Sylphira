@@ -1,11 +1,13 @@
 //! Picture avatars: a single image, or a set of PNGs that swap with the
 //! state and the mouth (the PNGTuber style). Pure CPU: images are decoded
-//! once at load and every later change is an index swap, so no GPU device,
-//! no per-frame drawing and no copying.
+//! once at load, so no GPU device and no per-frame drawing. A sprite keeps
+//! only each picture's visible part and copies it into the frame when the
+//! picture changes.
 
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::{Avatar, AvatarState, Capabilities, Frame, LipSync};
@@ -151,6 +153,71 @@ impl Avatar for StaticAvatar {
     }
 }
 
+/// A picture cut down to the box that holds all its visible pixels, and
+/// where that box sits in the full frame. A fully transparent picture is
+/// kept as one transparent pixel.
+#[derive(Debug)]
+struct Picture {
+    x: usize,
+    y: usize,
+    width: usize,
+    /// Premultiplied BGRA rows of the box, no padding.
+    pixels: Vec<u8>,
+}
+
+impl Picture {
+    fn crop(frame: &Frame) -> Self {
+        // Left, top, right and bottom of the visible pixels, all inclusive.
+        let mut bounds: Option<(usize, usize, usize, usize)> = None;
+        let stride = frame.width as usize * 4;
+        for (y, row) in frame.pixels.chunks_exact(stride).enumerate() {
+            let px = row.as_chunks::<4>().0;
+            // Premultiplied, so alpha 0 means the whole pixel is 0.
+            let visible = |p: &[u8; 4]| p[3] != 0;
+            let (Some(first), Some(last)) =
+                (px.iter().position(visible), px.iter().rposition(visible))
+            else {
+                continue;
+            };
+            let b = bounds.get_or_insert((first, y, last, y));
+            b.0 = b.0.min(first);
+            b.2 = b.2.max(last);
+            b.3 = y;
+        }
+        let Some((left, top, right, bottom)) = bounds else {
+            return Self {
+                x: 0,
+                y: 0,
+                width: 1,
+                pixels: vec![0; 4],
+            };
+        };
+        let (width, height) = (right - left + 1, bottom - top + 1);
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for row in frame.pixels.chunks_exact(stride).skip(top).take(height) {
+            pixels.extend_from_slice(&row[left * 4..(right + 1) * 4]);
+        }
+        Self {
+            x: left,
+            y: top,
+            width,
+            pixels,
+        }
+    }
+
+    /// Each row of the box with its byte range in a full frame that is
+    /// `frame_width` pixels wide.
+    fn rows(&self, frame_width: usize) -> impl Iterator<Item = (Range<usize>, &[u8])> {
+        self.pixels
+            .chunks_exact(self.width * 4)
+            .enumerate()
+            .map(move |(row, src)| {
+                let start = ((self.y + row) * frame_width + self.x) * 4;
+                (start..start + src.len(), src)
+            })
+    }
+}
+
 /// A folder of PNGs that swap with the state and the mouth.
 ///
 /// | File | Shown |
@@ -163,11 +230,18 @@ impl Avatar for StaticAvatar {
 /// A state with no picture of its own uses the base pair. A state picture
 /// with no open-mouth version keeps its mouth still rather than jumping
 /// back to the base face. All pictures must be the same size.
+///
+/// Memory is each picture's visible box plus one full frame, so pictures
+/// with transparent margins cost less than their size. Changing the picture
+/// copies the new box into that frame; the frame is only touched then.
 #[derive(Debug)]
 pub struct SpriteAvatar {
-    frames: Vec<Frame>,
-    /// Per state, indexes into `frames`: (mouth closed, mouth open).
+    pictures: Vec<Picture>,
+    /// Per state, indexes into `pictures`: (mouth closed, mouth open).
     table: [(usize, usize); AvatarState::ALL.len()],
+    /// The frame handed to the host, with `pictures[drawn]` copied into it.
+    shown: Frame,
+    drawn: usize,
     state: AvatarState,
     mouth_open: bool,
     caps: Capabilities,
@@ -176,7 +250,8 @@ pub struct SpriteAvatar {
 impl SpriteAvatar {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, LoadError> {
         let dir = dir.as_ref();
-        let mut frames: Vec<Frame> = Vec::new();
+        let mut pictures: Vec<Picture> = Vec::new();
+        let mut size = None;
         // Only fixed file names are read, never paths taken from the files.
         let mut load = |name: &str| -> Result<Option<usize>, LoadError> {
             let path = dir.join(format!("{name}.png"));
@@ -187,13 +262,11 @@ impl SpriteAvatar {
                 }
                 Err(e) => return Err(e),
             };
-            if let Some(first) = frames.first()
-                && (first.width, first.height) != (frame.width, frame.height)
-            {
+            if *size.get_or_insert((frame.width, frame.height)) != (frame.width, frame.height) {
                 return Err(LoadError::SizeMismatch(path));
             }
-            frames.push(frame);
-            Ok(Some(frames.len() - 1))
+            pictures.push(Picture::crop(&frame));
+            Ok(Some(pictures.len() - 1))
         };
 
         let idle = load("idle")?.ok_or_else(|| LoadError::MissingIdle(dir.into()))?;
@@ -213,18 +286,51 @@ impl SpriteAvatar {
             states: table.iter().any(|&pair| pair != (idle, talking)),
             lip_sync: table.iter().any(|&(closed, open)| closed != open),
         };
-        Ok(Self {
-            frames,
+        // `idle` loaded first, so `size` is set.
+        let (width, height) = size.unwrap_or_default();
+        let mut avatar = Self {
+            pictures,
             table,
+            shown: Frame {
+                width,
+                height,
+                pixels: vec![0; width as usize * height as usize * 4],
+            },
+            drawn: idle,
             state: AvatarState::Idle,
             mouth_open: false,
             caps,
-        })
+        };
+        avatar.show(idle);
+        Ok(avatar)
     }
 
-    /// Bytes held by decoded pictures: the avatar's whole pixel memory.
+    /// Bytes held for pictures: the cropped pictures and the frame.
     pub fn pixel_bytes(&self) -> usize {
-        self.frames.iter().map(|f| f.pixels.len()).sum()
+        let pictures: usize = self.pictures.iter().map(|p| p.pixels.len()).sum();
+        pictures + self.shown.pixels.len()
+    }
+
+    /// Copies picture `index` into the frame, after erasing the last one.
+    fn show(&mut self, index: usize) {
+        let width = self.shown.width as usize;
+        for (dst, _) in self.pictures[self.drawn].rows(width) {
+            self.shown.pixels[dst].fill(0);
+        }
+        for (dst, src) in self.pictures[index].rows(width) {
+            self.shown.pixels[dst].copy_from_slice(src);
+        }
+        self.drawn = index;
+    }
+
+    /// Brings the frame in line with the state and mouth. True if it changed.
+    fn refresh(&mut self) -> bool {
+        let wanted = self.current();
+        let changed = wanted != self.drawn;
+        if changed {
+            self.show(wanted);
+        }
+        changed
     }
 
     fn current(&self) -> usize {
@@ -239,9 +345,8 @@ impl Avatar for SpriteAvatar {
     }
 
     fn set_state(&mut self, state: AvatarState) -> bool {
-        let before = self.current();
         self.state = state;
-        self.current() != before
+        self.refresh()
     }
 
     fn set_lip_sync(&mut self, lip: LipSync) -> bool {
@@ -250,13 +355,12 @@ impl Avatar for SpriteAvatar {
         } else {
             lip.open >= OPEN_AT
         };
-        let before = self.current();
         self.mouth_open = open;
-        self.current() != before
+        self.refresh()
     }
 
     fn frame(&self) -> &Frame {
-        &self.frames[self.current()]
+        &self.shown
     }
 }
 
@@ -282,6 +386,26 @@ mod tests {
             .copied()
             .cycle()
             .take(px.len() * (width * height) as usize)
+            .collect();
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+
+    /// A 6x5 RGBA picture: `tag` red and 200 alpha inside the box
+    /// `[left, top, right, bottom]` (inclusive), transparent outside.
+    fn boxed(dir: &Path, name: &str, [left, top, right, bottom]: [u32; 4], tag: u8) {
+        let mut enc =
+            png::Encoder::new(File::create(dir.join(format!("{name}.png"))).unwrap(), 6, 5);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let data: Vec<u8> = (0..5)
+            .flat_map(|y| (0..6).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                if (left..=right).contains(&x) && (top..=bottom).contains(&y) {
+                    [tag, 50, 0, 200]
+                } else {
+                    [0; 4]
+                }
+            })
             .collect();
         enc.write_header().unwrap().write_image_data(&data).unwrap();
     }
@@ -349,6 +473,64 @@ mod tests {
     }
 
     #[test]
+    fn crop_keeps_only_the_visible_box() {
+        let dir = scratch("crop");
+        boxed(&dir, "inner", [2, 1, 4, 3], 9);
+        let picture = Picture::crop(&load_png(&dir.join("inner.png")).unwrap());
+        assert_eq!((picture.x, picture.y, picture.width), (2, 1, 3));
+        assert_eq!(picture.pixels.len(), 3 * 3 * 4);
+
+        // Visible pixels in opposite corners: the box is the whole picture.
+        boxed(&dir, "edges", [0, 0, 0, 0], 9);
+        let mut frame = load_png(&dir.join("edges.png")).unwrap();
+        frame.pixels[(4 * 6 + 5) * 4 + 3] = 255;
+        let picture = Picture::crop(&frame);
+        assert_eq!((picture.x, picture.y, picture.width), (0, 0, 6));
+        assert_eq!(picture.pixels, frame.pixels);
+
+        let blank = Frame {
+            width: 6,
+            height: 5,
+            pixels: vec![0; 6 * 5 * 4],
+        };
+        let picture = Picture::crop(&blank);
+        assert_eq!(picture.pixels, [0; 4]);
+    }
+
+    #[test]
+    fn frame_matches_the_uncropped_picture_after_every_swap() {
+        let dir = scratch("compose");
+        boxed(&dir, "idle", [1, 1, 3, 2], 1);
+        boxed(&dir, "talking", [2, 0, 5, 3], 2);
+        boxed(&dir, "sad", [0, 0, 5, 4], 3);
+        boxed(&dir, "excited", [9, 9, 9, 9], 4); // nothing visible
+        let uncropped = |name: &str| load_png(&dir.join(format!("{name}.png"))).unwrap();
+        let mut a = SpriteAvatar::open(&dir).unwrap();
+        assert_eq!(*a.frame(), uncropped("idle"));
+
+        let steps: [(Option<AvatarState>, f32, &str); 7] = [
+            (None, 0.9, "talking"),
+            (Some(AvatarState::Sad), 0.9, "sad"),
+            (Some(AvatarState::Excited), 0.9, "excited"),
+            (None, 0.0, "excited"),
+            (Some(AvatarState::Idle), 0.0, "idle"),
+            (None, 0.9, "talking"),
+            (None, 0.0, "idle"),
+        ];
+        let mut shown = "idle";
+        for (state, open, expected) in steps {
+            let mut changed = false;
+            if let Some(state) = state {
+                changed |= a.set_state(state);
+            }
+            changed |= a.set_lip_sync(LipSync::new(open, 0.0));
+            assert_eq!(changed, expected != shown, "redraw for {expected}");
+            assert_eq!(*a.frame(), uncropped(expected), "{expected}");
+            shown = expected;
+        }
+    }
+
+    #[test]
     fn idle_only_never_redraws() {
         let dir = scratch("idle-only");
         tagged(&dir, "idle", 1);
@@ -356,7 +538,7 @@ mod tests {
         assert_eq!(a.capabilities(), Capabilities::default());
         assert!(!a.set_lip_sync(LipSync::new(1.0, 0.0)));
         assert!(!a.set_state(AvatarState::Angry));
-        assert_eq!(a.pixel_bytes(), 16);
+        assert_eq!(a.pixel_bytes(), 32, "one picture, one frame");
     }
 
     #[test]
