@@ -79,6 +79,19 @@ pub fn decode_png(source: impl BufRead + Seek, path: &Path) -> Result<Frame, Loa
     // Palette, 16-bit and low-bit images all come out as 8-bit channels.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(png_err)?;
+    // png 0.18.1 panics expanding a palette whose length isn't a multiple of
+    // 3 (fixed upstream, unreleased). Drop this once a release has the fix.
+    if reader
+        .info()
+        .palette
+        .as_ref()
+        .is_some_and(|p| p.len() % 3 != 0)
+    {
+        return Err(png_err(png::DecodingError::IoError(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PLTE length is not a multiple of 3",
+        ))));
+    }
     let (width, height) = (reader.info().width, reader.info().height);
     if width > MAX_SIDE || height > MAX_SIDE {
         return Err(LoadError::TooLarge {
@@ -350,6 +363,14 @@ mod tests {
         assert_eq!(frame.pixels, [30, 20, 10, 255]);
         let cut = io::Cursor::new(&bytes[..bytes.len() - 20]);
         assert!(matches!(decode_png(cut, name), Err(LoadError::Png(..))));
+    }
+
+    #[test]
+    fn rejects_palette_not_a_multiple_of_three() {
+        // Found by the fuzzer: a 13-byte PLTE made png 0.18.1 panic.
+        let bytes = include_bytes!("../../../fuzz/corpus/png_decode/seed-plte13");
+        let result = decode_png(io::Cursor::new(bytes), Path::new("plte13.png"));
+        assert!(matches!(result, Err(LoadError::Png(..))));
     }
 
     #[test]
