@@ -1,0 +1,17 @@
+[package]
+name = "sylphira-ffi"
+version = "0.0.0"
+description = "C ABI over Sylphira for hosts that aren't Rust"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sylphira = { path = "../sylphira" }
+
+[dev-dependencies]
+png = "0.18"

@@ -9,9 +9,9 @@ The same way Mana pins Folio and Arcana: by commit, never by branch.
 - **Desktop app (Tauri, Rust):** a git dependency with a `rev`:
   `sylphira = { git = "https://github.com/Yuuzulight/Sylphira", rev = "<sha>" }`.
   Needs the repo to exist on GitHub first, or a path dependency for local work.
-- **Native launcher (C#):** needs a small C ABI (`cdylib`) over the `Avatar`
-  trait. Not built yet; only worth it if the native launcher stays the main
-  avatar host.
+- **Native launcher (C#):** uses the `sylphira-ffi` crate (`cdylib`, header in
+  `crates/sylphira-ffi/include/sylphira.h`). Only worth it if the native
+  launcher stays the main avatar host.
 
 ## Signals
 
