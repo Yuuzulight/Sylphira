@@ -170,6 +170,25 @@ impl Arbiter {
         true
     }
 
+    /// The earliest time a `resolve` call could change the shown state with no
+    /// other input, or `None` when nothing is pending. The time is absolute and
+    /// may already be past, which means `resolve` would change now. Call
+    /// `resolve` after each input change first, so the shown state is current.
+    pub fn next_deadline(&self) -> Option<f64> {
+        if self.speech.is_some() {
+            return None;
+        }
+        let shown = self.shown();
+        let hold_end = self.shown_since + shown.rank().1;
+        if shown == AvatarState::Done {
+            // The beat ends at done_until, but Done also has to be held.
+            return Some(self.done_until.max(hold_end));
+        }
+        // What would show once any Done beat has ended.
+        let after = self.desired(f64::INFINITY);
+        (after != shown && after.rank().0 < shown.rank().0).then_some(hold_end)
+    }
+
     fn desired(&self, now: f64) -> AvatarState {
         if let Some(speech) = self.speech {
             return speech;
@@ -268,5 +287,44 @@ mod tests {
         a.set(Done, true);
         assert!(!a.resolve(0.0));
         assert_eq!(a.shown(), Idle);
+    }
+
+    #[test]
+    fn held_state_deadline_is_the_end_of_its_hold() {
+        let mut a = Arbiter::new();
+        a.set(Working, true);
+        a.resolve(0.0);
+        assert_eq!(a.next_deadline(), None, "Working is still on");
+        a.set(Working, false);
+        assert_eq!(a.next_deadline(), Some(1.0));
+        assert!(!a.resolve(0.5));
+        assert!(a.resolve(1.0), "resolve at the deadline drops the hold");
+        assert_eq!(a.shown(), Idle);
+        assert_eq!(a.next_deadline(), None);
+    }
+
+    #[test]
+    fn done_beat_deadline_is_the_end_of_the_beat() {
+        let mut a = Arbiter::new();
+        a.pulse_done(0.0);
+        a.resolve(0.0);
+        assert_eq!(a.next_deadline(), Some(1.2));
+        assert!(!a.resolve(1.19));
+        assert!(a.resolve(1.2));
+        assert_eq!(a.next_deadline(), None);
+    }
+
+    #[test]
+    fn no_deadline_when_nothing_is_pending() {
+        let mut a = Arbiter::new();
+        assert_eq!(a.next_deadline(), None, "idle");
+        a.set(Working, true);
+        a.set_speech(Sad);
+        a.resolve(0.0);
+        assert_eq!(
+            a.next_deadline(),
+            None,
+            "speech has no hold, even with Working behind"
+        );
     }
 }
