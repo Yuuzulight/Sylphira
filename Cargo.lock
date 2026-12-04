@@ -96,6 +96,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sylphira-ffi"
+version = "0.0.0"
+dependencies = [
+ "png",
+ "sylphira",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
