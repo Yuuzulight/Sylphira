@@ -5,7 +5,7 @@ description = "Any avatar. Any form. One engine."
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-# No licence field yet: the licence hasn't been chosen (see README).
+license.workspace = true
 
 [dependencies]
 png = "0.18"

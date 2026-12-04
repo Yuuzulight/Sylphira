@@ -52,7 +52,7 @@ today), `wgpu` 30.0 (MIT/Apache-2.0), `glam` 0.34 (MIT/Apache-2.0),
 0.12 (BSD-3-Clause), `softbuffer` 0.4 (MIT/Apache-2.0), `winit` 0.30
 (Apache-2.0), `ufbx` 0.11 (MIT/Unlicense), `inox2d` 0.2 (BSD-2-Clause).
 
-None of these force a licence choice on Sylphira. Cubism Core and the Spine
+All of these work with Sylphira's MIT OR Apache-2.0 licence. Cubism Core and the Spine
 runtimes are the only proprietary pieces in the whole space.
 
 ## Name

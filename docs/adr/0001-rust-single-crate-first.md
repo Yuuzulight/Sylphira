@@ -20,4 +20,4 @@ non-Rust hosts.
 - Picture-only hosts link one small crate with one dependency (`png`).
 - No empty placeholder crates. The workspace exists so splitting later is a
   one-line change, not a migration.
-- Every crate is `publish = false` until the licence is chosen.
+- Every crate is `publish = false` until I decide to put it on crates.io.

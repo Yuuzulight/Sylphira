@@ -1,8 +1,11 @@
 # Contributing
 
-Sylphira isn't open for contributions yet: the licence isn't chosen, and
-until it is, I can't accept code under clear terms. This file is here so the
-rules are ready when it opens.
+Sylphira isn't public yet, so it isn't taking contributions. This file is
+here so the rules are ready when it opens.
+
+Sylphira is licensed under MIT OR Apache-2.0. Unless you explicitly say
+otherwise, anything you send for inclusion is dual licensed the same way, with
+no extra terms.
 
 ## Before sending a change
 

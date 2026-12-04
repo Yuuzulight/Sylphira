@@ -36,6 +36,5 @@ avatars on the CPU, a benchmark with real numbers, docs and CI config.
 
 ## Before going public
 
-- Choose the licence.
 - Trademark check beyond the US register.
 - Create the GitHub repo, enable CI, open the backlog as issues.

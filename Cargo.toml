@@ -6,7 +6,8 @@ resolver = "3"
 edition = "2024"
 # 1.88: let-chains (`if let ... &&`) and slice::as_chunks.
 rust-version = "1.88"
-# Nothing goes to crates.io until the licence is chosen.
+license = "MIT OR Apache-2.0"
+# Not on crates.io until I decide to publish.
 publish = false
 
 [profile.release]

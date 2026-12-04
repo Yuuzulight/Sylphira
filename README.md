@@ -9,8 +9,7 @@ friends, and react to what the character is doing and saying.
 I'm building it for Mana, my desktop companion, but it doesn't depend on her.
 Any app that wants an avatar should be able to use it.
 
-> **Status: Phase 0.** Local only, not published, and the licence isn't chosen
-> yet. Until it is, nothing here is licensed for reuse.
+> **Status: Phase 0.** Local only, not published yet.
 
 ## What works today
 
@@ -63,3 +62,17 @@ Rust 1.88 or newer.
 - [Using Sylphira from Mana](docs/integration-mana.md)
 - [Decisions (ADRs)](docs/adr/)
 - [Roadmap](docs/roadmap.md) and [proposed backlog](docs/backlog.md)
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in Sylphira by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
