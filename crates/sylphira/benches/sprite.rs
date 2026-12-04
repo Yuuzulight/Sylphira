@@ -31,6 +31,74 @@ fn write_png(path: &Path, width: u32, height: u32, seed: u8) {
     enc.write_header().unwrap().write_image_data(&data).unwrap();
 }
 
+/// (working set, private bytes) of this whole process, from the OS.
+/// Working set is RSS; private is memory only this process holds (on Windows
+/// the private commit charge, on Linux anonymous RSS).
+#[cfg(windows)]
+fn process_memory() -> Option<(usize, usize)> {
+    /// PROCESS_MEMORY_COUNTERS_EX.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        page_fault_count: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        /// Paged and non-paged pool and pagefile usage, peak and current.
+        quotas: [usize; 6],
+        private_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, size: u32) -> i32;
+    }
+    let size = size_of::<Counters>() as u32;
+    let mut counters = Counters {
+        size,
+        ..Counters::default()
+    };
+    // SAFETY: GetCurrentProcess takes no arguments and returns a pseudo-handle
+    // that needs no closing. `counters` is a live, writable struct with the
+    // layout of PROCESS_MEMORY_COUNTERS_EX, and `size` is exactly its size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0).then_some((counters.working_set, counters.private_usage))
+}
+
+#[cfg(target_os = "linux")]
+fn process_memory() -> Option<(usize, usize)> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let kib = |key: &str| -> Option<usize> {
+        let line = status.lines().find_map(|l| l.strip_prefix(key))?;
+        Some(
+            line.trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<usize>()
+                .ok()?
+                * 1024,
+        )
+    };
+    Some((kib("VmRSS:")?, kib("RssAnon:")?))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_memory() -> Option<(usize, usize)> {
+    None
+}
+
+fn print_memory(label: &str) {
+    const MIB: f64 = 1024.0 * 1024.0;
+    match process_memory() {
+        Some((rss, private)) => println!(
+            "process memory, {label}: working set {:.1} MiB, private {:.1} MiB",
+            rss as f64 / MIB,
+            private as f64 / MIB
+        ),
+        None => println!("process memory, {label}: not measured on this OS"),
+    }
+}
+
 fn median(mut f: impl FnMut() -> Duration) -> Duration {
     let mut times: Vec<Duration> = (0..RUNS).map(|_| f()).collect();
     times.sort();
@@ -59,6 +127,16 @@ fn main() {
 
     println!("pictures: {width}x{height} RGBA, release build, median of {RUNS} runs\n");
 
+    // Whole-process memory, taken before the repeated timing runs below so
+    // the allocator holds only what the avatar itself needs.
+    print_memory("baseline");
+    let static_avatar = StaticAvatar::open(dir.join("idle.png")).unwrap();
+    print_memory("static avatar loaded");
+    drop(static_avatar);
+    let mut avatar = SpriteAvatar::open(&dir).unwrap();
+    print_memory("sprite avatar loaded");
+    println!();
+
     let t = median(|| {
         let start = Instant::now();
         black_box(StaticAvatar::open(dir.join("idle.png")).unwrap());
@@ -71,7 +149,6 @@ fn main() {
         black_box(SpriteAvatar::open(&dir).unwrap());
         start.elapsed()
     });
-    let mut avatar = SpriteAvatar::open(&dir).unwrap();
     println!("sprite avatar load (10 PNGs):      {t:.2?}");
     println!(
         "sprite pixel memory:               {:.1} MiB ({} bytes)",
