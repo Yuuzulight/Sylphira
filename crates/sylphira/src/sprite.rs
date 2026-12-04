@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 
 use crate::{Avatar, AvatarState, Capabilities, Frame, LipSync};
@@ -67,8 +67,15 @@ impl std::error::Error for LoadError {
 /// Decodes any PNG into a premultiplied BGRA [`Frame`].
 pub fn load_png(path: &Path) -> Result<Frame, LoadError> {
     let file = File::open(path).map_err(|e| LoadError::Io(path.into(), e))?;
+    decode_png(BufReader::new(file), path)
+}
+
+/// [`load_png`] on bytes already in hand. `path` only names the source in
+/// errors. Public for the fuzz target, not part of the supported API.
+#[doc(hidden)]
+pub fn decode_png(source: impl BufRead + Seek, path: &Path) -> Result<Frame, LoadError> {
     let png_err = |e| LoadError::Png(path.into(), e);
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+    let mut decoder = png::Decoder::new(source);
     // Palette, 16-bit and low-bit images all come out as 8-bit channels.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(png_err)?;
@@ -325,6 +332,24 @@ mod tests {
         let junk = dir.join("junk.png");
         fs::write(&junk, b"not a png").unwrap();
         assert!(matches!(load_png(&junk), Err(LoadError::Png(..))));
+    }
+
+    #[test]
+    fn decodes_from_memory_and_rejects_truncation() {
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[10, 20, 30])
+            .unwrap();
+
+        let name = Path::new("memory.png");
+        let frame = decode_png(io::Cursor::new(&bytes), name).unwrap();
+        assert_eq!(frame.pixels, [30, 20, 10, 255]);
+        let cut = io::Cursor::new(&bytes[..bytes.len() - 20]);
+        assert!(matches!(decode_png(cut, name), Err(LoadError::Png(..))));
     }
 
     #[test]
