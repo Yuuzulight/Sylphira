@@ -34,7 +34,7 @@ in `fuzz/fuzz_targets/`, with a seed or two you generated yourself in
 the fix.
 
 On Windows, put the folder holding `clang_rt.asan_dynamic-x86_64.dll` (under
-the Visual Studio MSVC `bin\Hostx64d`) on `PATH` first, or the target
+the Visual Studio MSVC `bin\Hostx64\x64`) on `PATH` first, or the target
 won't start.
 
 ## Rules
