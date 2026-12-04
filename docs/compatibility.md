@@ -8,7 +8,7 @@ reason.
 |---|---|---|---|
 | Single PNG | **Works** | CPU | none |
 | PNGTuber folder (`idle`/`talking` + per-state PNGs) | **Works** | CPU | none |
-| Animated GIF / APNG / WebP sprites | Planned | CPU | decoder crates are MIT/Apache-2.0 |
+| Animated GIF / APNG / WebP sprites | **Works** | CPU | decoder crates (`png`, `gif`, `image-webp`) are MIT/Apache-2.0 |
 | PNGTuber-Plus / veadotube project files | Research | CPU | PNGTuber-Plus is Unlicense; veadotube's format isn't publicly documented as far as I found |
 | Live2D Cubism (`.moc3`) | Planned | CPU first, GPU later | Cubism Core is proprietary; users supply it, never vendored (see below) |
 | Inochi2D (`.inp` / `.inx`) | Research | likely GPU | BSD-2-Clause; the Rust runtime `inox2d` is at 0.2.0, last released 2024-02 |

@@ -10,9 +10,9 @@ visible, even when nothing on it moves.
 ## Decision
 
 `set_state` and `set_lip_sync` return `true` only when the visible picture
-changed. The engine has no timer and no thread. Animated formats will add a
-"when do you next need a frame?" query instead of a fixed tick, so the host can
-sleep until then.
+changed. The engine has no timer and no thread. Animated formats say when they
+next need a frame (`next_frame_due`) and are told how much time passed
+(`advance`), instead of a fixed tick, so the host can sleep until then.
 
 ## Consequences
 
