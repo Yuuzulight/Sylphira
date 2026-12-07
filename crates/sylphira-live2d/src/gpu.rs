@@ -2,6 +2,7 @@
 //! and receives a GPU texture that can be sampled without a CPU readback.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -10,7 +11,10 @@ use wgpu::*;
 use crate::core::Model;
 use crate::raster::Texture as Atlas;
 use crate::scene::{INVERTED_MASK_FLAG, Mesh, Point, RenderItem, RenderPlan, Scene};
-use crate::{Error, Live2dModel, Result};
+use crate::{
+    DisplayInfo, Error, HitArea, Live2dModel, ModelGroup, ModelMetadata, ModelUserData, MotionInfo,
+    Result, animation, physics, pose,
+};
 
 pub const OUTPUT_FORMAT: TextureFormat = TextureFormat::Bgra8Unorm;
 const MASK_FORMAT: TextureFormat = TextureFormat::R8Unorm;
@@ -85,6 +89,7 @@ pub(crate) struct Renderer {
 /// A Live2D model with uploaded mipmapped textures and reusable frame surfaces.
 pub struct GpuAvatar {
     model: Model,
+    metadata: ModelMetadata,
     renderer: Renderer,
 }
 
@@ -99,10 +104,117 @@ impl GpuAvatar {
         height: u32,
     ) -> Result<Self> {
         let Live2dModel {
-            model, textures, ..
+            model,
+            textures,
+            metadata,
         } = model;
         let renderer = Renderer::new(&textures, device, queue, width, height)?;
-        Ok(Self { model, renderer })
+        Ok(Self {
+            model,
+            metadata,
+            renderer,
+        })
+    }
+
+    pub fn motion(&self, group: &str, index: usize) -> Result<Option<animation::Motion>> {
+        self.metadata.motion(group, index)
+    }
+
+    pub fn idle_motion(&self) -> Result<Option<animation::Motion>> {
+        self.metadata.idle_motion()
+    }
+
+    pub fn motion_groups(&self) -> Vec<&str> {
+        self.metadata.motion_groups()
+    }
+
+    pub fn motion_count(&self, group: &str) -> usize {
+        self.metadata.motion_count(group)
+    }
+
+    pub fn motions_in_group(&self, group: &str) -> &[MotionInfo] {
+        self.metadata.motions_in_group(group)
+    }
+
+    pub fn expression(&self, name: &str) -> Result<Option<animation::Expression>> {
+        self.metadata.expression(name)
+    }
+
+    pub fn expression_names(&self) -> Vec<&str> {
+        self.metadata.expression_names()
+    }
+
+    pub fn physics(&self) -> Result<Option<physics::Physics>> {
+        self.metadata.physics(&self.model)
+    }
+
+    pub fn parameter_ranges(&self) -> BTreeMap<String, physics::ParameterRange> {
+        self.model.parameter_ranges()
+    }
+
+    pub fn part_ids(&self) -> &[String] {
+        self.model.part_ids()
+    }
+
+    pub fn drawable_ids(&self) -> &[String] {
+        self.model.drawable_ids()
+    }
+
+    pub fn pose_controller(&self) -> Result<Option<pose::PoseController>> {
+        self.metadata.pose_controller()
+    }
+
+    pub fn display_info(&self) -> Result<Option<DisplayInfo>> {
+        self.metadata.display_info()
+    }
+
+    pub fn user_data(&self) -> Result<Option<ModelUserData>> {
+        self.metadata.user_data()
+    }
+
+    pub fn groups(&self) -> &[ModelGroup] {
+        self.metadata.groups()
+    }
+
+    pub fn eye_blink_parameters(&self) -> Vec<&str> {
+        self.metadata.parameter_group_ids("EyeBlink")
+    }
+
+    pub fn lip_sync_parameters(&self) -> Vec<&str> {
+        self.metadata.parameter_group_ids("LipSync")
+    }
+
+    pub fn hit_areas(&self) -> &[HitArea] {
+        self.metadata.hit_areas()
+    }
+
+    pub fn hit_test(&self, canvas_x: f32, canvas_y: f32) -> Vec<&str> {
+        self.metadata.hit_test(&self.model, canvas_x, canvas_y)
+    }
+
+    /// Hit-tests all declared hit areas at `(frame_x, frame_y)` in the current
+    /// GPU render surface dimensions.
+    pub fn hit_test_frame(&self, frame_x: f32, frame_y: f32) -> Result<Vec<&str>> {
+        self.metadata.hit_test_frame(
+            &self.model,
+            frame_x,
+            frame_y,
+            self.renderer.target.size.width,
+            self.renderer.target.size.height,
+        )
+    }
+
+    pub fn hit_test_drawable(&self, drawable_id: &str, canvas_x: f32, canvas_y: f32) -> bool {
+        self.model
+            .hit_test_drawable(drawable_id, canvas_x, canvas_y)
+    }
+
+    pub fn model_opacity(&self) -> f32 {
+        self.model.model_opacity()
+    }
+
+    pub fn set_model_opacity(&mut self, opacity: f32) -> Result<bool> {
+        self.model.set_model_opacity(opacity)
     }
 
     pub fn set_parameter(&mut self, name: &str, value: f32) -> Result<bool> {

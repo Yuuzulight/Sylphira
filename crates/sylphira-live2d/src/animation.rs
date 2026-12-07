@@ -10,11 +10,36 @@ use crate::{Error, Result, read_bounded};
 
 pub type ParameterPose = BTreeMap<String, f32>;
 
-/// A model's parameter values plus its part-opacity inputs.
-#[derive(Clone, Debug, Default)]
+pub const DEFAULT_FADE_TIME: f32 = 1.0;
+
+/// A model's parameter values, part opacities, and model-level animation channels.
+#[derive(Clone, Debug)]
 pub struct ModelPose {
     pub parameters: ParameterPose,
     pub parts: BTreeMap<String, f32>,
+    pub model_opacity: f32,
+    pub eye_blink: Option<f32>,
+    pub lip_sync: Option<f32>,
+}
+
+impl Default for ModelPose {
+    fn default() -> Self {
+        Self {
+            parameters: ParameterPose::new(),
+            parts: BTreeMap::new(),
+            model_opacity: 1.0,
+            eye_blink: None,
+            lip_sync: None,
+        }
+    }
+}
+
+/// An authored event marker along a motion timeline.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserDataEvent {
+    pub time: f32,
+    pub value: String,
 }
 
 const MAX_ANIMATION_BYTES: u64 = 8 * 1024 * 1024;
@@ -23,20 +48,27 @@ const MAX_ANIMATION_BYTES: u64 = 8 * 1024 * 1024;
 #[serde(rename_all = "PascalCase")]
 struct MotionFile {
     version: u32,
-    meta: MotionMeta,
+    meta: MotionMetaFile,
+    #[serde(default)]
     curves: Vec<CurveFile>,
+    #[serde(default)]
+    user_data: Vec<UserDataEvent>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct MotionMeta {
+struct MotionMetaFile {
     duration: f32,
     #[serde(default, rename = "Loop")]
     repeating: bool,
-    #[serde(default)]
-    fade_in_time: f32,
-    #[serde(default)]
-    fade_out_time: f32,
+    #[serde(default = "default_true")]
+    are_beziers_restricted: bool,
+    fade_in_time: Option<f32>,
+    fade_out_time: Option<f32>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -49,10 +81,21 @@ struct CurveFile {
     fade_out_time: Option<f32>,
 }
 
+enum ModelChannel {
+    Opacity,
+    EyeBlink,
+    LipSync,
+}
+
 pub struct Motion {
-    meta: MotionMeta,
+    duration: f32,
+    repeating: bool,
+    fade_in_time: f32,
+    fade_out_time: f32,
     parameters: Vec<Curve>,
     parts: Vec<Curve>,
+    model_curves: Vec<(ModelChannel, Curve)>,
+    user_data: Vec<UserDataEvent>,
     unsupported_curves: usize,
 }
 
@@ -102,46 +145,162 @@ impl Motion {
 
     fn parse_with_fades(bytes: &[u8], fade_in: Option<f32>, fade_out: Option<f32>) -> Result<Self> {
         let file: MotionFile = parse_json(bytes)?;
-        let mut meta = file.meta;
-        if let Some(fade) = fade_in.filter(|value| *value >= 0.0) {
-            meta.fade_in_time = fade;
-        }
-        if let Some(fade) = fade_out.filter(|value| *value >= 0.0) {
-            meta.fade_out_time = fade;
-        }
-        if file.version != 3 || !meta.duration.is_finite() || meta.duration <= 0.0 {
+        if file.version != 3 || !file.meta.duration.is_finite() || file.meta.duration <= 0.0 {
             return Err(Error::Invalid("invalid motion version or duration"));
         }
+        let meta_fade_in = resolve_fade_time(file.meta.fade_in_time, DEFAULT_FADE_TIME)?;
+        let meta_fade_out = resolve_fade_time(file.meta.fade_out_time, DEFAULT_FADE_TIME)?;
+        let fade_in_time = resolve_fade_time(fade_in, meta_fade_in)?;
+        let fade_out_time = resolve_fade_time(fade_out, meta_fade_out)?;
+        let restricted = file.meta.are_beziers_restricted;
+
         let mut parameters = Vec::new();
         let mut parts = Vec::new();
+        let mut model_curves = Vec::new();
         let mut unsupported_curves = 0;
-        for file in file.curves {
-            match file.target.as_str() {
-                "Parameter" => parameters.push(Curve::parse(file, &meta)?),
-                "PartOpacity" => parts.push(Curve::parse(file, &meta)?),
+        for curve in file.curves {
+            match curve.target.as_str() {
+                "Parameter" => parameters.push(Curve::parse(
+                    curve,
+                    fade_in_time,
+                    fade_out_time,
+                    restricted,
+                )?),
+                "PartOpacity" => parts.push(Curve::parse(
+                    curve,
+                    fade_in_time,
+                    fade_out_time,
+                    restricted,
+                )?),
+                "Model" => match curve.id.as_str() {
+                    "Opacity" => model_curves.push((
+                        ModelChannel::Opacity,
+                        Curve::parse(curve, fade_in_time, fade_out_time, restricted)?,
+                    )),
+                    "EyeBlink" => model_curves.push((
+                        ModelChannel::EyeBlink,
+                        Curve::parse(curve, fade_in_time, fade_out_time, restricted)?,
+                    )),
+                    "LipSync" => model_curves.push((
+                        ModelChannel::LipSync,
+                        Curve::parse(curve, fade_in_time, fade_out_time, restricted)?,
+                    )),
+                    _ => unsupported_curves += 1,
+                },
                 _ => unsupported_curves += 1,
             }
         }
-        if parameters.is_empty() && parts.is_empty() {
+        if parameters.is_empty() && parts.is_empty() && model_curves.is_empty() {
             return Err(Error::Invalid("motion has no supported curves"));
         }
+        let mut user_data = file.user_data;
+        for event in &user_data {
+            if !event.time.is_finite() || event.time < 0.0 {
+                return Err(Error::Invalid("invalid motion UserData timestamp"));
+            }
+        }
+        user_data.sort_by(|a, b| a.time.total_cmp(&b.time));
         Ok(Self {
-            meta,
+            duration: file.meta.duration,
+            repeating: file.meta.repeating,
+            fade_in_time,
+            fade_out_time,
             parameters,
             parts,
+            model_curves,
+            user_data,
             unsupported_curves,
         })
     }
 
     pub fn duration(&self) -> f32 {
-        self.meta.duration
+        self.duration
     }
 
     pub fn is_looping(&self) -> bool {
-        self.meta.repeating
+        self.repeating
     }
 
-    /// Counts curves that the evaluator skips, such as model-level effects.
+    pub fn fade_in_time(&self) -> f32 {
+        self.fade_in_time
+    }
+
+    pub fn fade_out_time(&self) -> f32 {
+        self.fade_out_time
+    }
+
+    pub fn user_data(&self) -> &[UserDataEvent] {
+        &self.user_data
+    }
+
+    /// Returns user-data events falling within `[prev_time, curr_time]`,
+    /// handling looping wrap-around intervals without dropping `t == 0` or `t == duration`.
+    pub fn events_between(&self, prev_time: f32, curr_time: f32) -> Vec<&UserDataEvent> {
+        if self.user_data.is_empty() || !prev_time.is_finite() || !curr_time.is_finite() {
+            return Vec::new();
+        }
+        let duration = self.duration;
+        let mut out = Vec::new();
+        if !self.is_looping() {
+            if curr_time < prev_time || curr_time < 0.0 || prev_time > duration {
+                return out;
+            }
+            self.push_events_in_range(prev_time.max(0.0), curr_time.min(duration), &mut out);
+            return out;
+        }
+
+        if curr_time < prev_time {
+            if prev_time < 0.0 || curr_time < 0.0 || prev_time > duration || curr_time > duration {
+                return out;
+            }
+            self.push_events_in_range(prev_time, duration, &mut out);
+            self.push_events_in_range(0.0, curr_time, &mut out);
+            return out;
+        }
+
+        if curr_time < 0.0 {
+            return out;
+        }
+        let prev_clamped = prev_time.max(0.0);
+        if curr_time <= duration {
+            self.push_events_in_range(prev_clamped, curr_time, &mut out);
+            return out;
+        }
+
+        let span = curr_time - prev_clamped;
+        let p = prev_clamped.rem_euclid(duration);
+        if span >= duration {
+            self.push_events_in_range(p, duration, &mut out);
+            let before_p = self.user_data.partition_point(|event| event.time < p);
+            out.extend(self.user_data[..before_p].iter());
+            return out;
+        }
+        let raw_c = curr_time.rem_euclid(duration);
+        let c = if curr_time > 0.0 && raw_c == 0.0 {
+            duration
+        } else {
+            raw_c
+        };
+        if c < p {
+            self.push_events_in_range(p, duration, &mut out);
+            self.push_events_in_range(0.0, c, &mut out);
+        } else {
+            self.push_events_in_range(p, c, &mut out);
+        }
+        out
+    }
+
+    fn push_events_in_range<'a>(&'a self, start: f32, end: f32, out: &mut Vec<&'a UserDataEvent>) {
+        let start_idx = self.user_data.partition_point(|event| event.time < start);
+        for event in &self.user_data[start_idx..] {
+            if event.time > end {
+                break;
+            }
+            out.push(event);
+        }
+    }
+
+    /// Counts curves that the evaluator skips, such as unrecognized target types.
     pub fn unsupported_curves(&self) -> usize {
         self.unsupported_curves
     }
@@ -157,8 +316,8 @@ impl Motion {
         }
     }
 
-    /// Samples parameter and part-opacity channels. Resolve pose groups after
-    /// applying all motion layers and before submitting the frame to Core.
+    /// Samples parameter, part-opacity, and model-level channels. Resolve pose
+    /// groups after applying all motion layers and before submitting the frame to Core.
     pub fn apply_model(&self, pose: &mut ModelPose, elapsed: f32, weight: f32) {
         let Some(time) = self.sample_time(elapsed, weight) else {
             return;
@@ -177,6 +336,28 @@ impl Motion {
                 *value = mix(*value, curve.at(time), weight.clamp(0.0, 1.0));
             }
         }
+        for (channel, curve) in &self.model_curves {
+            match channel {
+                ModelChannel::Opacity => {
+                    self.apply_curve(curve, &mut pose.model_opacity, elapsed, time, weight);
+                    pose.model_opacity = pose.model_opacity.clamp(0.0, 1.0);
+                }
+                ModelChannel::EyeBlink => {
+                    if weight > 0.0 {
+                        let alpha = self.curve_alpha(curve, elapsed, time, weight);
+                        let value = mix(pose.eye_blink.unwrap_or(1.0), curve.at(time), alpha);
+                        pose.eye_blink = Some(value);
+                    }
+                }
+                ModelChannel::LipSync => {
+                    if weight > 0.0 {
+                        let alpha = self.curve_alpha(curve, elapsed, time, weight);
+                        let value = mix(pose.lip_sync.unwrap_or(0.0), curve.at(time), alpha);
+                        pose.lip_sync = Some(value);
+                    }
+                }
+            }
+        }
     }
 
     fn sample_time(&self, elapsed: f32, weight: f32) -> Option<f32> {
@@ -190,37 +371,47 @@ impl Motion {
         }
     }
 
-    fn apply_curve(&self, curve: &Curve, value: &mut f32, elapsed: f32, time: f32, weight: f32) {
+    fn curve_alpha(&self, curve: &Curve, elapsed: f32, time: f32, weight: f32) -> f32 {
         let exit = if self.is_looping() {
             1.0
         } else {
             fade(self.duration() - time, curve.fade_out)
         };
-        let alpha = weight.clamp(0.0, 1.0) * fade(elapsed, curve.fade_in) * exit;
+        weight.clamp(0.0, 1.0) * fade(elapsed, curve.fade_in) * exit
+    }
+
+    fn apply_curve(&self, curve: &Curve, value: &mut f32, elapsed: f32, time: f32, weight: f32) {
+        let alpha = self.curve_alpha(curve, elapsed, time, weight);
         *value = mix(*value, curve.at(time), alpha);
     }
 }
 
 impl Curve {
-    fn parse(file: CurveFile, meta: &MotionMeta) -> Result<Self> {
+    fn parse(
+        file: CurveFile,
+        global_fade_in: f32,
+        global_fade_out: f32,
+        restricted: bool,
+    ) -> Result<Self> {
         let mut data = file.segments.as_slice();
-        let first = key(&mut data)?;
+        let first = key(&mut data, false)?;
         let mut previous = first;
         let mut segments = Vec::new();
         while let Some((&tag, points)) = data.split_first() {
             data = points;
             let kind = match tag {
                 0.0 => Interpolation::Linear,
-                1.0 => Interpolation::Cubic(key(&mut data)?, key(&mut data)?),
+                1.0 => Interpolation::Cubic(key(&mut data, true)?, key(&mut data, true)?),
                 2.0 => Interpolation::Stepped,
                 3.0 => Interpolation::InverseStepped,
                 _ => return Err(Error::Invalid("unknown motion segment")),
             };
-            let end = key(&mut data)?;
+            let end = key(&mut data, false)?;
             if end.time <= previous.time {
                 return Err(Error::Invalid("motion segment times must increase"));
             }
-            if let Interpolation::Cubic(a, b) = kind
+            if restricted
+                && let Interpolation::Cubic(a, b) = kind
                 && (!(previous.time..=end.time).contains(&a.time)
                     || !(previous.time..=end.time).contains(&b.time))
             {
@@ -231,15 +422,12 @@ impl Curve {
             segments.push(Segment { end, kind });
             previous = end;
         }
-        let duration = |local: Option<f32>, global: f32| {
-            local.filter(|time| *time >= 0.0).unwrap_or(global).max(0.0)
-        };
         Ok(Self {
             id: file.id,
             first,
             segments,
-            fade_in: duration(file.fade_in_time, meta.fade_in_time),
-            fade_out: duration(file.fade_out_time, meta.fade_out_time),
+            fade_in: resolve_fade_time(file.fade_in_time, global_fade_in)?,
+            fade_out: resolve_fade_time(file.fade_out_time, global_fade_out)?,
         })
     }
 
@@ -291,11 +479,19 @@ impl Curve {
     }
 }
 
-fn key(data: &mut &[f32]) -> Result<Key> {
+fn resolve_fade_time(value: Option<f32>, default: f32) -> Result<f32> {
+    match value {
+        Some(time) if !time.is_finite() => Err(Error::Invalid("fade time must be finite")),
+        Some(time) if time >= 0.0 => Ok(time),
+        _ => Ok(default),
+    }
+}
+
+fn key(data: &mut &[f32], allow_negative_time: bool) -> Result<Key> {
     let Some((&[time, value], rest)) = data.split_first_chunk::<2>() else {
         return Err(Error::Invalid("incomplete motion key"));
     };
-    if !time.is_finite() || !value.is_finite() || time < 0.0 {
+    if !time.is_finite() || !value.is_finite() || (!allow_negative_time && time < 0.0) {
         return Err(Error::Invalid("invalid motion key"));
     }
     *data = rest;
@@ -320,10 +516,15 @@ fn fade(elapsed: f32, duration: f32) -> f32 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct ExpressionFile {
+    fade_in_time: Option<f32>,
+    fade_out_time: Option<f32>,
+    #[serde(default)]
+    parameters: Vec<ExpressionParameter>,
+}
+
 pub struct Expression {
-    #[serde(default)]
     fade_in_time: f32,
-    #[serde(default)]
     fade_out_time: f32,
     parameters: Vec<ExpressionParameter>,
 }
@@ -352,7 +553,20 @@ impl Expression {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        parse_json(bytes)
+        let file: ExpressionFile = parse_json(bytes)?;
+        Ok(Self {
+            fade_in_time: resolve_fade_time(file.fade_in_time, DEFAULT_FADE_TIME)?,
+            fade_out_time: resolve_fade_time(file.fade_out_time, DEFAULT_FADE_TIME)?,
+            parameters: file.parameters,
+        })
+    }
+
+    pub fn fade_in_time(&self) -> f32 {
+        self.fade_in_time
+    }
+
+    pub fn fade_out_time(&self) -> f32 {
+        self.fade_out_time
     }
 
     pub fn fade_in_weight(&self, elapsed: f32) -> f32 {
@@ -394,7 +608,7 @@ mod tests {
     fn samples_segment_types_and_restores_base_after_motion() {
         let motion = Motion::parse(
             br#"{
-            "Version":3,"Meta":{"Duration":4},"Curves":[
+            "Version":3,"Meta":{"Duration":4,"FadeInTime":0,"FadeOutTime":0},"Curves":[
                 {"Target":"Parameter","Id":"Head","Segments":[0,0,0,1,2,1,1,2,1,4,2,4,2,3,6,3,4,8]}
             ]
         }"#,
@@ -427,5 +641,152 @@ mod tests {
             ParameterPose::from([("A".into(), 1.0), ("B".into(), 1.0), ("C".into(), 1.0)]);
         expression.apply(&mut pose, 0.5);
         assert_eq!((pose["A"], pose["B"], pose["C"]), (2.0, 2.0, 0.5));
+    }
+
+    #[test]
+    fn parses_and_samples_model_only_curves() {
+        let motion = Motion::parse(
+            br#"{
+            "Version":3,
+            "Meta":{"Duration":2,"FadeInTime":0,"FadeOutTime":0},
+            "Curves":[
+                {"Target":"Model","Id":"Opacity","Segments":[0,1,0,2,0]},
+                {"Target":"Model","Id":"EyeBlink","Segments":[0,1,0,1,0,0,2,1]},
+                {"Target":"Model","Id":"LipSync","Segments":[0,0,0,2,0.8]}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let mut pose = ModelPose::default();
+        motion.apply_model(&mut pose, 1.0, 1.0);
+        assert!((pose.model_opacity - 0.5).abs() < 1e-5);
+        assert!((pose.eye_blink.unwrap() - 0.0).abs() < 1e-5);
+        assert!((pose.lip_sync.unwrap() - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_motion_user_data_and_queries_loop_and_non_loop_intervals() {
+        let bytes = br#"{
+            "Version":3,
+            "Meta":{"Duration":4,"Loop":true,"FadeInTime":0,"FadeOutTime":0},
+            "Curves":[{"Target":"Parameter","Id":"P","Segments":[0,0,0,4,1]}],
+            "UserData":[
+                {"Time":4.0,"Value":"end"},
+                {"Time":0.0,"Value":"start"},
+                {"Time":1.5,"Value":"mid"}
+            ]
+        }"#;
+        let looping = Motion::parse(bytes).unwrap();
+        assert_eq!(
+            looping
+                .user_data()
+                .iter()
+                .map(|e| (e.time, e.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0.0, "start"), (1.5, "mid"), (4.0, "end")]
+        );
+        let values = |prev, curr| {
+            looping
+                .events_between(prev, curr)
+                .into_iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(0.0, 0.0), vec!["start"]);
+        assert_eq!(values(0.0, 4.0), vec!["start", "mid", "end"]);
+        assert_eq!(values(3.5, 4.0), vec!["end"]);
+        assert_eq!(values(3.5, 0.5), vec!["end", "start"]);
+        assert_eq!(values(3.5, 4.5), vec!["end", "start"]);
+        assert_eq!(values(4.0, 4.5), vec!["start"]);
+
+        let non_looping = Motion::parse(
+            br#"{
+            "Version":3,
+            "Meta":{"Duration":4,"Loop":false},
+            "Curves":[{"Target":"Parameter","Id":"P","Segments":[0,0,0,4,1]}],
+            "UserData":[
+                {"Time":0.0,"Value":"start"},
+                {"Time":1.5,"Value":"mid"},
+                {"Time":4.0,"Value":"end"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let nl_values = |prev, curr| {
+            non_looping
+                .events_between(prev, curr)
+                .into_iter()
+                .map(|e| e.value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(nl_values(0.0, 0.0), vec!["start"]);
+        assert_eq!(nl_values(0.0, 1.5), vec!["start", "mid"]);
+        assert_eq!(nl_values(3.5, 4.0), vec!["end"]);
+        assert!(nl_values(3.5, 0.5).is_empty());
+    }
+
+    #[test]
+    fn resolves_cubism_fade_defaults_and_zero_cuts() {
+        let omitted = Motion::parse(
+            br#"{"Version":3,"Meta":{"Duration":4},"Curves":[{"Target":"Parameter","Id":"P","Segments":[0,0,0,4,4]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(omitted.fade_in_time(), 1.0);
+        assert_eq!(omitted.fade_out_time(), 1.0);
+
+        let negative = Motion::parse(
+            br#"{"Version":3,"Meta":{"Duration":4,"FadeInTime":-1,"FadeOutTime":-1},"Curves":[{"Target":"Parameter","Id":"P","FadeInTime":-1,"FadeOutTime":-1,"Segments":[0,0,0,4,4]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(negative.fade_in_time(), 1.0);
+        assert_eq!(negative.fade_out_time(), 1.0);
+        let mut pose = ParameterPose::from([("P".into(), 0.0)]);
+        negative.apply(&mut pose, 0.5, 1.0);
+        // Halfway through a 1.0s smooth cosine fade, fade weight = 0.5, curve value = 0.5 -> 0.25.
+        assert!((pose["P"] - 0.25).abs() < 1e-5);
+
+        let zero_cut = Motion::parse_with_fades(
+            br#"{"Version":3,"Meta":{"Duration":4,"FadeInTime":0.5,"FadeOutTime":0.5},"Curves":[{"Target":"Parameter","Id":"P","Segments":[0,0,0,4,4]}]}"#,
+            Some(0.0),
+            Some(-1.0),
+        )
+        .unwrap();
+        assert_eq!(zero_cut.fade_in_time(), 0.0);
+        assert_eq!(zero_cut.fade_out_time(), 0.5);
+        let mut pose = ParameterPose::from([("P".into(), 0.0)]);
+        zero_cut.apply(&mut pose, 0.5, 1.0);
+        assert!((pose["P"] - 0.5).abs() < 1e-5);
+
+        let exp_default = Expression::parse(br#"{"Parameters":[]}"#).unwrap();
+        assert_eq!(exp_default.fade_in_time(), 1.0);
+        assert_eq!(exp_default.fade_out_time(), 1.0);
+        let exp_neg =
+            Expression::parse(br#"{"FadeInTime":-1,"FadeOutTime":0,"Parameters":[]}"#).unwrap();
+        assert_eq!(exp_neg.fade_in_time(), 1.0);
+        assert_eq!(exp_neg.fade_out_time(), 0.0);
+    }
+
+    #[test]
+    fn respects_are_beziers_restricted_flag() {
+        let unrestricted_bytes = br#"{
+            "Version":3,
+            "Meta":{"Duration":2,"Loop":false,"AreBeziersRestricted":false,"FadeInTime":0,"FadeOutTime":0},
+            "Curves":[
+                {"Target":"Parameter","Id":"P","Segments":[0,0,1,-0.25,0.2,2.25,0.8,2,1]}
+            ]
+        }"#;
+        let motion = Motion::parse(unrestricted_bytes).unwrap();
+        let mut pose = ParameterPose::from([("P".into(), 0.0)]);
+        motion.apply(&mut pose, 1.0, 1.0);
+        assert!((pose["P"] - 0.5).abs() < 1e-4);
+
+        let restricted_bytes = br#"{
+            "Version":3,
+            "Meta":{"Duration":2,"AreBeziersRestricted":true},
+            "Curves":[
+                {"Target":"Parameter","Id":"P","Segments":[0,0,1,-0.25,0.2,2.25,0.8,2,1]}
+            ]
+        }"#;
+        assert!(Motion::parse(restricted_bytes).is_err());
     }
 }

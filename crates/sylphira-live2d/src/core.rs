@@ -5,7 +5,7 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::slice;
 
-use crate::scene::{ColorBlendMode, Mesh, Offscreen, Point, Scene};
+use crate::scene::{ColorBlendMode, Mesh, Offscreen, Point, Scene, resolve_part_enclosing};
 use crate::{
     Error, Result,
     animation::{ModelPose, ParameterPose},
@@ -86,7 +86,9 @@ pub(crate) struct Model {
     core: Core,
     parameters: HashMap<String, Parameter>,
     parts: HashMap<String, Parameter>,
-    part_count: usize,
+    part_ids: Vec<String>,
+    drawable_ids: Vec<String>,
+    model_opacity: f32,
 }
 
 struct Parameter {
@@ -94,6 +96,7 @@ struct Parameter {
     min: f32,
     max: f32,
     default: f32,
+    repeat: bool,
 }
 
 pub(crate) struct Canvas {
@@ -234,12 +237,14 @@ impl Model {
             let parameter_min: Getter<f32> = symbol!("csmGetParameterMinimumValues");
             let parameter_max: Getter<f32> = symbol!("csmGetParameterMaximumValues");
             let parameter_default: Getter<f32> = symbol!("csmGetParameterDefaultValues");
+            let parameter_repeats: Getter<i32> = symbol!("csmGetParameterRepeats");
             let model = ptr.as_ptr();
             let count = parameter_count(model);
             let ids = checked_slice(parameter_ids(model), count)?;
             let mins = checked_slice(parameter_min(model), count)?;
             let maxes = checked_slice(parameter_max(model), count)?;
             let defaults = checked_slice(parameter_default(model), count)?;
+            let repeats = checked_slice(parameter_repeats(model), count)?;
             let mut parameters = HashMap::with_capacity(ids.len());
             for (index, &id) in ids.iter().enumerate() {
                 let (min, max, default) = (mins[index], maxes[index], defaults[index]);
@@ -260,17 +265,19 @@ impl Model {
                         min,
                         max,
                         default,
+                        repeat: repeats[index] != 0,
                     },
                 );
             }
             let part_count: Count = symbol!("csmGetPartCount");
-            let part_ids: Getter<*const c_char> = symbol!("csmGetPartIds");
+            let part_ids_getter: Getter<*const c_char> = symbol!("csmGetPartIds");
             let part_opacities: ValueArray = symbol!("csmGetPartOpacities");
             let raw_part_count = part_count(model);
-            let ids = checked_slice(part_ids(model), raw_part_count)?;
+            let raw_part_ids = checked_slice(part_ids_getter(model), raw_part_count)?;
             let opacities = checked_slice(part_opacities(model), raw_part_count)?;
-            let mut parts = HashMap::with_capacity(ids.len());
-            for (index, &id) in ids.iter().enumerate() {
+            let mut parts = HashMap::with_capacity(raw_part_ids.len());
+            let mut part_ids = Vec::with_capacity(raw_part_ids.len());
+            for (index, &id) in raw_part_ids.iter().enumerate() {
                 if id.is_null() || !opacities[index].is_finite() {
                     return Err(Error::Invalid("invalid Core part data"));
                 }
@@ -278,6 +285,7 @@ impl Model {
                     .to_str()
                     .map_err(|_| Error::Invalid("invalid Cubism part name"))?;
                 let default = opacities[index].clamp(0.0, 1.0);
+                part_ids.push(id.to_owned());
                 parts.insert(
                     id.to_owned(),
                     Parameter {
@@ -285,13 +293,28 @@ impl Model {
                         min: 0.0,
                         max: 1.0,
                         default,
+                        repeat: false,
                     },
                 );
+            }
+            let drawable_count: Count = symbol!("csmGetDrawableCount");
+            let drawable_ids_getter: Getter<*const c_char> = symbol!("csmGetDrawableIds");
+            let raw_drawable_count = drawable_count(model);
+            let raw_drawable_ids = checked_slice(drawable_ids_getter(model), raw_drawable_count)?;
+            let mut drawable_ids = Vec::with_capacity(raw_drawable_ids.len());
+            for &id in raw_drawable_ids {
+                if id.is_null() {
+                    return Err(Error::Invalid("invalid Core drawable id"));
+                }
+                let id = CStr::from_ptr(id)
+                    .to_str()
+                    .map_err(|_| Error::Invalid("invalid Cubism drawable name"))?;
+                drawable_ids.push(id.to_owned());
             }
             let core = Core {
                 update: symbol!("csmUpdateModel"),
                 canvas: symbol!("csmReadCanvasInfo"),
-                count: symbol!("csmGetDrawableCount"),
+                count: drawable_count,
                 render_orders,
                 constant_flags: symbol!("csmGetDrawableConstantFlags"),
                 dynamic_flags: symbol!("csmGetDrawableDynamicFlags"),
@@ -320,7 +343,9 @@ impl Model {
                 core,
                 parameters,
                 parts,
-                part_count: ids.len(),
+                part_ids,
+                drawable_ids,
+                model_opacity: 1.0,
             })
         }
     }
@@ -399,7 +424,8 @@ impl Model {
                     .offscreen
                     .as_ref()
                     .ok_or(Error::Invalid("missing Cubism offscreen API"))?;
-                let part_count_i32 = i32::try_from(self.part_count)
+                let part_count = self.part_ids.len();
+                let part_count_i32 = i32::try_from(part_count)
                     .map_err(|_| Error::Invalid("Cubism part limit exceeded"))?;
                 let drawable_parents = checked_slice((api.drawable_parents)(model), count)?;
                 let raw_part_parents = checked_slice((api.part_parents)(model), part_count_i32)?;
@@ -416,7 +442,7 @@ impl Model {
 
                 let part_parents = raw_part_parents
                     .iter()
-                    .map(|&index| optional_index(index, self.part_count, "part parent"))
+                    .map(|&index| optional_index(index, part_count, "part parent"))
                     .collect::<Result<Vec<_>>>()?;
                 let part_offscreens = raw_part_offscreens
                     .iter()
@@ -426,7 +452,7 @@ impl Model {
                 for i in 0..offscreen_count as usize {
                     let owner_part = usize::try_from(off_owners[i])
                         .ok()
-                        .filter(|&owner| owner < self.part_count)
+                        .filter(|&owner| owner < part_count)
                         .ok_or(Error::Invalid("invalid Cubism offscreen owner index"))?;
                     let mask_slice = checked_slice(off_masks[i], off_mask_counts[i])?;
                     if mask_slice
@@ -455,6 +481,7 @@ impl Model {
                 (None, Vec::new(), Vec::new(), Vec::new())
             };
 
+            let part_count = self.part_ids.len();
             let mut meshes = Vec::with_capacity(count as usize);
             for i in 0..count as usize {
                 let blend = match blend_modes {
@@ -463,7 +490,7 @@ impl Model {
                 };
                 let parent_part = match drawable_parents {
                     Some(parents) => {
-                        optional_index(parents[i], self.part_count, "drawable parent part")?
+                        optional_index(parents[i], part_count, "drawable parent part")?
                     }
                     None => None,
                 };
@@ -485,13 +512,95 @@ impl Model {
                 });
             }
 
-            Ok(Scene {
+            let mut scene = Scene {
                 meshes,
                 offscreens,
                 part_parents,
                 part_offscreens,
-            })
+            };
+            apply_model_opacity_to_scene(&mut scene, self.model_opacity)?;
+            Ok(scene)
         }
+    }
+
+    pub fn part_ids(&self) -> &[String] {
+        &self.part_ids
+    }
+
+    pub fn drawable_ids(&self) -> &[String] {
+        &self.drawable_ids
+    }
+
+    pub fn model_opacity(&self) -> f32 {
+        self.model_opacity
+    }
+
+    pub fn set_model_opacity(&mut self, opacity: f32) -> Result<bool> {
+        if !opacity.is_finite() {
+            return Err(Error::Invalid("model opacity must be finite"));
+        }
+        let clamped = opacity.clamp(0.0, 1.0);
+        let changed = self.model_opacity != clamped;
+        self.model_opacity = clamped;
+        Ok(changed)
+    }
+
+    pub fn hit_test_drawable(&self, drawable_id: &str, canvas_x: f32, canvas_y: f32) -> bool {
+        if !canvas_x.is_finite() || !canvas_y.is_finite() {
+            return false;
+        }
+        let Ok(canvas) = self.canvas() else {
+            return false;
+        };
+        let model_x = (canvas_x - canvas.origin.x) / canvas.pixels_per_unit;
+        let model_y = (canvas.origin.y - canvas_y) / canvas.pixels_per_unit;
+        self.hit_test_drawable_model(drawable_id, model_x, model_y)
+    }
+
+    pub fn hit_test_drawable_model(&self, drawable_id: &str, model_x: f32, model_y: f32) -> bool {
+        if !model_x.is_finite() || !model_y.is_finite() {
+            return false;
+        }
+        let model = self.ptr.as_ptr();
+        let core = &self.core;
+        // SAFETY: arrays returned by Core are tied to the live model while `&self` is borrowed.
+        unsafe {
+            let count = (core.count)(model);
+            if !(1..=8192).contains(&count) {
+                return false;
+            }
+            let Ok(dynamic) = checked_slice((core.dynamic_flags)(model), count) else {
+                return false;
+            };
+            let Ok(vertex_counts) = checked_slice((core.vertex_counts)(model), count) else {
+                return false;
+            };
+            let Ok(positions) = checked_slice((core.positions)(model), count) else {
+                return false;
+            };
+            let Ok(index_counts) = checked_slice((core.index_counts)(model), count) else {
+                return false;
+            };
+            let Ok(indices) = checked_slice((core.indices)(model), count) else {
+                return false;
+            };
+
+            for (i, id) in self.drawable_ids.iter().enumerate() {
+                if id != drawable_id || i >= count as usize {
+                    continue;
+                }
+                let Ok(verts) = checked_slice(positions[i], vertex_counts[i]) else {
+                    continue;
+                };
+                let Ok(tris) = checked_slice(indices[i], index_counts[i]) else {
+                    continue;
+                };
+                if hit_test_mesh(dynamic[i] & 1 != 0, verts, tris, model_x, model_y) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn default_pose(&self) -> ParameterPose {
@@ -525,18 +634,28 @@ impl Model {
                 .iter()
                 .map(|(name, part)| (name.clone(), part.default))
                 .collect(),
+            model_opacity: 1.0,
+            eye_blink: None,
+            lip_sync: None,
         }
     }
 
     pub fn apply_model_pose(&mut self, pose: &ModelPose) -> Result<bool> {
-        self.set_values(
+        if !pose.model_opacity.is_finite() {
+            return Err(Error::Invalid("model opacity must be finite"));
+        }
+        let next_opacity = pose.model_opacity.clamp(0.0, 1.0);
+        let changed_values = self.set_values(
             pose.parameters
                 .iter()
                 .map(|(name, &value)| (name.as_str(), value)),
             pose.parts
                 .iter()
                 .map(|(name, &value)| (name.as_str(), value)),
-        )
+        )?;
+        let changed_opacity = self.model_opacity != next_opacity;
+        self.model_opacity = next_opacity;
+        Ok(changed_values || changed_opacity)
     }
 
     pub fn set_parameter(&mut self, name: &str, value: f32) -> Result<bool> {
@@ -601,13 +720,138 @@ fn stage_values<'a>(
             Some(if value.is_finite() {
                 Ok((
                     descriptor.index,
-                    value.clamp(descriptor.min, descriptor.max),
+                    wrap_or_clamp_parameter(
+                        value,
+                        descriptor.min,
+                        descriptor.max,
+                        descriptor.repeat,
+                    ),
                 ))
             } else {
                 Err(Error::Invalid("pose channel value must be finite"))
             })
         })
         .collect()
+}
+
+pub(crate) fn wrap_or_clamp_parameter(value: f32, min: f32, max: f32, repeat: bool) -> f32 {
+    if !repeat {
+        return value.clamp(min, max);
+    }
+    let span = f64::from(max) - f64::from(min);
+    if !span.is_finite() || span <= 0.0 {
+        return min;
+    }
+    if (min..=max).contains(&value) {
+        return value;
+    }
+    let offset = (f64::from(value) - f64::from(min)).rem_euclid(span);
+    ((f64::from(min) + offset) as f32).clamp(min, max)
+}
+
+pub(crate) fn apply_model_opacity_to_scene(
+    scene: &mut Scene<'_>,
+    model_opacity: f32,
+) -> Result<()> {
+    let model_opacity = model_opacity.clamp(0.0, 1.0);
+    if model_opacity == 1.0 {
+        return Ok(());
+    }
+    if scene.offscreens.is_empty() {
+        for mesh in &mut scene.meshes {
+            mesh.opacity *= model_opacity;
+        }
+        return Ok(());
+    }
+    let part_enclosing = resolve_part_enclosing(&scene.part_parents, &scene.part_offscreens)?;
+    let part_count = scene.part_parents.len();
+    for offscreen in &mut scene.offscreens {
+        if offscreen.owner_part >= part_count {
+            return Err(Error::Invalid("invalid Cubism offscreen owner index"));
+        }
+        let is_nested = scene.part_parents[offscreen.owner_part]
+            .and_then(|parent_part| part_enclosing[parent_part])
+            .is_some();
+        if !is_nested {
+            offscreen.opacity *= model_opacity;
+        }
+    }
+    for mesh in &mut scene.meshes {
+        if mesh.parent_part.is_some_and(|index| index >= part_count) {
+            return Err(Error::Invalid("invalid Cubism drawable parent part index"));
+        }
+        let is_nested = mesh
+            .parent_part
+            .and_then(|part| part_enclosing[part])
+            .is_some();
+        if !is_nested {
+            mesh.opacity *= model_opacity;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hit_test_mesh(
+    visible: bool,
+    positions: &[Point],
+    indices: &[u16],
+    x: f32,
+    y: f32,
+) -> bool {
+    visible && hit_test_triangles(positions, indices, x, y)
+}
+
+pub(crate) fn hit_test_triangles(positions: &[Point], indices: &[u16], x: f32, y: f32) -> bool {
+    let (triangles, remainder) = indices.as_chunks::<3>();
+    if !x.is_finite()
+        || !y.is_finite()
+        || positions.is_empty()
+        || triangles.is_empty()
+        || !remainder.is_empty()
+    {
+        return false;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in positions {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return false;
+        }
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    if x < min_x || x > max_x || y < min_y || y > max_y {
+        return false;
+    }
+    for &[i0, i1, i2] in triangles {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            positions.get(usize::from(i0)),
+            positions.get(usize::from(i1)),
+            positions.get(usize::from(i2)),
+        ) else {
+            return false;
+        };
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if area == 0.0 || !area.is_finite() {
+            continue;
+        }
+        let e0 = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        let e1 = (c.x - b.x) * (y - b.y) - (c.y - b.y) * (x - b.x);
+        let e2 = (a.x - c.x) * (y - c.y) - (a.y - c.y) * (x - c.x);
+        let inside = if area > 0.0 {
+            e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0
+        } else {
+            e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0
+        };
+        if inside {
+            return true;
+        }
+    }
+    false
 }
 
 unsafe fn apply_values(values: *mut f32, updates: &[(usize, f32)]) -> bool {
@@ -633,4 +877,105 @@ unsafe fn checked_slice<'a, T>(ptr: *const T, count: i32) -> Result<&'a [T]> {
     }
     // SAFETY: the caller uses a valid pointer/count pair from the live Core model.
     Ok(unsafe { slice::from_raw_parts(ptr, count as usize) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::ColorBlendMode;
+
+    #[test]
+    fn repeat_parameter_wraps_and_clamps_non_repeat() {
+        assert_eq!(wrap_or_clamp_parameter(200.0, -180.0, 180.0, false), 180.0);
+        assert_eq!(
+            wrap_or_clamp_parameter(-200.0, -180.0, 180.0, false),
+            -180.0
+        );
+        assert!((wrap_or_clamp_parameter(190.0, -180.0, 180.0, true) - (-170.0)).abs() < 1e-5);
+        assert!((wrap_or_clamp_parameter(-190.0, -180.0, 180.0, true) - 170.0).abs() < 1e-5);
+        assert!((wrap_or_clamp_parameter(540.0, -180.0, 180.0, true) - (-180.0)).abs() < 1e-5);
+        assert_eq!(wrap_or_clamp_parameter(180.0, -180.0, 180.0, true), 180.0);
+        assert_eq!(wrap_or_clamp_parameter(-180.0, -180.0, 180.0, true), -180.0);
+        assert_eq!(wrap_or_clamp_parameter(42.0, 5.0, 5.0, true), 5.0);
+    }
+
+    #[test]
+    fn model_opacity_applies_to_root_only_without_double_applying_offscreens() {
+        static POS: [Point; 3] = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 0.0, y: 1.0 },
+        ];
+        static IDX: [u16; 3] = [0, 1, 2];
+        let make_mesh = |order: i32, opacity: f32, parent_part: Option<usize>| Mesh {
+            order,
+            flags: 0,
+            visible: true,
+            texture: 0,
+            opacity,
+            positions: &POS,
+            uvs: &POS,
+            indices: &IDX,
+            masks: &[],
+            multiply: [1.0; 4],
+            screen: [0.0; 4],
+            blend: ColorBlendMode::Normal,
+            parent_part,
+        };
+        let make_offscreen = |owner_part: usize, opacity: f32| Offscreen {
+            blend: ColorBlendMode::Normal,
+            opacity,
+            owner_part,
+            multiply: [1.0; 4],
+            screen: [0.0; 4],
+            masks: &[],
+            flags: 0,
+        };
+        let mut scene = Scene {
+            meshes: vec![
+                make_mesh(0, 0.8, Some(0)),
+                make_mesh(1, 0.6, Some(1)),
+                make_mesh(2, 0.9, Some(2)),
+                make_mesh(3, 1.0, None),
+            ],
+            offscreens: vec![make_offscreen(1, 0.5), make_offscreen(2, 0.7)],
+            part_parents: vec![None, Some(0), Some(1)],
+            part_offscreens: vec![None, Some(0), Some(1)],
+        };
+        apply_model_opacity_to_scene(&mut scene, 0.5).unwrap();
+        assert!((scene.meshes[0].opacity - 0.4).abs() < 1e-6);
+        assert!((scene.meshes[1].opacity - 0.6).abs() < 1e-6);
+        assert!((scene.meshes[2].opacity - 0.9).abs() < 1e-6);
+        assert!((scene.meshes[3].opacity - 0.5).abs() < 1e-6);
+        assert!((scene.offscreens[0].opacity - 0.25).abs() < 1e-6);
+        assert!((scene.offscreens[1].opacity - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn triangle_hit_test_handles_hits_misses_invisible_and_holes() {
+        // Outer square [0, 4] x [0, 4] with interior hole [1, 3] x [1, 3].
+        let positions = [
+            Point { x: 0.0, y: 0.0 }, // 0
+            Point { x: 4.0, y: 0.0 }, // 1
+            Point { x: 4.0, y: 4.0 }, // 2
+            Point { x: 0.0, y: 4.0 }, // 3
+            Point { x: 1.0, y: 1.0 }, // 4
+            Point { x: 3.0, y: 1.0 }, // 5
+            Point { x: 3.0, y: 3.0 }, // 6
+            Point { x: 1.0, y: 3.0 }, // 7
+        ];
+        // Mix CCW and CW winding across the 8 border triangles.
+        let indices: [u16; 24] = [
+            0, 1, 5, 0, 5, 4, // bottom
+            1, 2, 6, 1, 6, 5, // right
+            2, 6, 7, 2, 7, 3, // top (CW)
+            3, 7, 4, 3, 4, 0, // left (CW)
+        ];
+        assert!(hit_test_mesh(true, &positions, &indices, 0.5, 0.5));
+        assert!(hit_test_mesh(true, &positions, &indices, 2.0, 3.5));
+        assert!(!hit_test_mesh(true, &positions, &indices, 2.0, 2.0)); // inside hole
+        assert!(!hit_test_mesh(true, &positions, &indices, 5.0, 2.0)); // outside AABB
+        assert!(!hit_test_mesh(false, &positions, &indices, 0.5, 0.5)); // invisible
+        assert!(!hit_test_mesh(true, &positions, &indices, f32::NAN, 0.5));
+    }
 }
