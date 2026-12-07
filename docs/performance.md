@@ -107,3 +107,65 @@ frame on CPU, 14 ms with GPU-backed Skia, for her heaviest model) and its
 render timer runs every 15–46 ms while visible. Sylphira's picture path
 replaces that loop with redraw-on-change; the Live2D path will have to earn its
 frames the same way.
+
+## Direct Live2D CPU preview
+
+Local Windows release builds, 1920×1080 transparent output, 15 renders of
+the same neutral pose after one initial render. Both renderers used Mana's
+configured DeepSeek-chan model and the same local Cubism Core. The timings
+cover the render call, including frame allocation. They exclude loading,
+PNG encoding and presentation. Mana's reference used its CPU Skia renderer.
+
+| Renderer | Median | p95 |
+|---|---:|---:|
+| Sylphira CPU | 117.87 ms | 142.30 ms |
+| Mana CPU Skia | 107.08 ms | 131.18 ms |
+
+The two neutral frames overlapped on 99.74% of the union of pixels with
+alpha above 0.5. Mean absolute premultiplied RGBA channel difference over that
+union was 0.0055 on a 0–1 scale. Setting `ParamAngleX` to 30 changed the output
+around the head and shoulders.
+
+This measures one model and a CPU reference. The 16.7 ms frame budget for
+1080p60 calls for a GPU path. VTube Studio, tracking latency, animation and
+presentation timings are still unmeasured.
+
+## Direct Live2D GPU preview
+
+Release build on Windows with an RTX 5080 and Vulkan. The renderer used
+Mana's configured DeepSeek-chan model and produced a transparent 1920×1080
+GPU texture. Each timed sample started before frame preparation and ended
+at GPU completion. Model loading, PNG readback and encoding, and window
+presentation were outside the sample interval.
+
+| Workload | Samples | Median | p95 | Over 16.7 ms |
+|---|---:|---:|---:|---:|
+| Repeated neutral pose | 300 | 3.57 ms | 6.31 ms | 0 |
+| Authored idle motion, including curve sampling and deformation | 600 | 4.21 ms | 5.90 ms | 0 |
+
+The GPU output covers the same silhouette as Mana's CPU renderer to about
+99.7% at an alpha threshold of 0.5. This is a render benchmark on one GPU
+and one model. The desktop preview also presented 180 frames using the
+model's authored Idle motion. A paced OBS session, input-to-display latency,
+and the comparison against VTube Studio still need qualification.
+
+## Pose and physics preview
+
+The GPU path renders Hiyori's authored part-opacity tracks and pose
+transitions. A local render captured the neutral lowered-arm pose, the
+midpoint of the FlickUp transition, and the settled raised-arm pose.
+
+Mana's configured DeepSeek-chan model has 131 physics groups. With its
+authored idle motion and physics active, 600 transparent 1080p samples on
+the same RTX 5080 ran at **5.08 ms median** and **7.33 ms p95** through GPU
+completion. None exceeded 16.7 ms. Window presentation was outside the
+timed interval. The Hiyori viewer presented 180 frames with physics enabled.
+
+A separate fixed-step check compared 180 samples at 60 Hz against Mana's
+physics implementation. It used a head and body rotation pulse at half
+the positive parameter range from frame 30 through 89. Of 292 shared
+physics outputs, 169 varied by more than 0.1 in the reference. Across
+those channels, the per-channel mean absolute error divided by the
+reference channel's excursion had a median of **0.48%** and a 90th
+percentile of **2.51%**. VTube Studio comparisons and other tracking
+sequences are still pending.

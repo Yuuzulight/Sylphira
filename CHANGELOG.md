@@ -21,4 +21,8 @@
 - Research: PNGTuber-Plus `.save` format documented in
   `docs/formats/pngtuber-plus.md`, with an import recommendation (#8).
 - Live2D design doc (bring-your-own Cubism Core, CPU first, port list, draft
-  Expandable Application request); no code yet.
+  Expandable Application request).
+- `sylphira-live2d`: direct Cubism Core preview crate with CPU reference
+  rasterizer, `wgpu` transparent GPU renderer (`gpu` feature), `winit` desktop
+  viewer (`viewer` feature), pose groups, authored motions/expressions, and
+  fixed-step physics.
