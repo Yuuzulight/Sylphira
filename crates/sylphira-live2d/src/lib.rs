@@ -4,9 +4,16 @@ mod core;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod physics;
+pub mod playback;
 pub mod pose;
 mod raster;
 mod scene;
+
+pub use playback::{
+    BreathController, ExpressionPlayer, EyeBlinkController, IdleOrder, LipSyncController,
+    Live2dAvatar, Live2dPlayer, LookAtController, MotionEvent, MotionPlayer, MotionPriority,
+    TrackingInputs,
+};
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
