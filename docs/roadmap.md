@@ -30,8 +30,9 @@ CPU, GPU and memory use, minor visual differences, and any model limitations.
 Accept playback only after comparing moving sequences, including eyes, mouth,
 occlusion, motion transitions, and physics, in addition to neutral frames.
 
-The Windows preview has classic GPU drawing, parameter and part motions,
-expressions, pose groups, fixed-step physics, and local presentation.
+The Windows preview has mipmapped GPU drawing with transparent output, all 18
+Cubism 5 color blend modes, nested offscreen composition, parameter and part
+motions, expressions, pose groups, fixed-step physics, and local presentation.
 The full release checklist above remains open.
 
 - Bring-your-own Cubism Core loader (never vendored).

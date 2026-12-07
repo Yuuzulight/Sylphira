@@ -53,10 +53,11 @@ cargo run --release -p sylphira-live2d --features gpu --example render_gpu -- CO
 
 Add `--motion FILE --physics` after the sample count to time playback with
 the model's physics. The CPU reference is available through the `render`
-example. The preview supports classic drawable blending and clipping,
-parameter and part-opacity motions, expressions, pose groups, and
-fixed-step physics. Cubism offscreen composition, extended blending,
-model-level motion effects, live tracking and OBS capture remain open.
+example. The preview supports Cubism 3 through 5.3+ models, classic and
+extended Cubism 5 color blend modes, nested offscreen composition (with opacity,
+multiply/screen tint, and clipping masks), parameter and part-opacity motions,
+expressions, pose groups, and fixed-step physics. Model-level motion effects,
+live tracking and OBS capture remain open.
 See [performance](docs/performance.md) for measurements.
 
 ## Using it

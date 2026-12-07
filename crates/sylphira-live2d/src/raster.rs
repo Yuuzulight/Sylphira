@@ -2,7 +2,10 @@ use std::io::{BufRead, Seek};
 
 use sylphira::Frame;
 
-use crate::core::{Mesh, Model, Point};
+use crate::core::Model;
+use crate::scene::{
+    ColorBlendMode, INVERTED_MASK_FLAG, Mesh, Point, RenderItem, RenderPlan, Scene,
+};
 use crate::{Error, Result};
 
 pub(crate) struct Texture {
@@ -12,6 +15,20 @@ pub(crate) struct Texture {
 }
 
 impl Texture {
+    #[cfg(test)]
+    pub(crate) fn from_premultiplied_bgra(
+        width: usize,
+        height: usize,
+        pixels: Vec<[u8; 4]>,
+    ) -> Self {
+        assert_eq!(pixels.len(), width * height);
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     pub fn open(source: impl BufRead + Seek, remaining: usize) -> Result<Self> {
         let mut decoder = png::Decoder::new_with_limits(
             source,
@@ -119,14 +136,15 @@ pub(crate) fn render(
     height: u32,
 ) -> Result<Frame> {
     let canvas = model.canvas()?;
-    let meshes = model.meshes()?;
+    let scene = model.scene()?;
     let scale = (width as f32 / canvas.size.x).min(height as f32 / canvas.size.y);
     let origin = Point {
         x: (width as f32 - canvas.size.x * scale) * 0.5 + canvas.origin.x * scale,
         y: (height as f32 - canvas.size.y * scale) * 0.5 + canvas.origin.y * scale,
     };
     let unit = canvas.pixels_per_unit * scale;
-    let positions: Vec<Vec<Point>> = meshes
+    let positions: Vec<Vec<Point>> = scene
+        .meshes
         .iter()
         .map(|mesh| {
             mesh.positions
@@ -138,8 +156,17 @@ pub(crate) fn render(
                 .collect()
         })
         .collect();
-    let mut order: Vec<usize> = (0..meshes.len()).collect();
-    order.sort_unstable_by_key(|&index| (meshes[index].order, index));
+    render_scene(&scene, &positions, textures, width, height)
+}
+
+pub(crate) fn render_scene(
+    scene: &Scene<'_>,
+    positions: &[Vec<Point>],
+    textures: &[Texture],
+    width: u32,
+    height: u32,
+) -> Result<Frame> {
+    let plan = scene.render_plan()?;
     let surface = Surface {
         width: width as usize,
         height: height as usize,
@@ -147,53 +174,147 @@ pub(crate) fn render(
     let count = surface.width * surface.height;
     let mut pixels = vec![0; count * 4];
     let mut mask = Vec::new();
-    let mut previous_masks = &[][..];
-
-    for index in order {
-        let mesh = &meshes[index];
-        if !mesh.visible || mesh.opacity <= 0.0 || mesh.indices.is_empty() {
-            continue;
-        }
-        if !mesh.masks.is_empty() && mesh.masks != previous_masks {
-            mask.resize(count, 0);
-            mask.fill(0);
-            for &index in mesh.masks {
-                let index = index as usize;
-                let source = meshes
-                    .get(index)
-                    .ok_or(Error::Invalid("invalid clipping mask index"))?;
-                let texture = texture_for(textures, source)?;
-                surface.draw(source, &positions[index], |offset, uv| {
-                    let alpha = texture.sample(uv)[3];
-                    mask[offset] = byte(alpha + (1.0 - alpha) * f32::from(mask[offset]) / 255.0);
-                })?;
-            }
-            previous_masks = mesh.masks;
-        }
-        let texture = texture_for(textures, mesh)?;
-        surface.draw(mesh, &positions[index], |offset, uv| {
-            let mask_alpha = if mesh.masks.is_empty() {
-                1.0
-            } else {
-                f32::from(if mesh.flags & 8 == 0 {
-                    mask[offset]
-                } else {
-                    255 - mask[offset]
-                }) / 255.0
-            };
-            if mask_alpha > 0.0 {
-                let source = texture.sample(uv);
-                let offset = offset * 4;
-                composite(&mut pixels[offset..offset + 4], source, mask_alpha, mesh);
-            }
-        })?;
-    }
-
+    let mut previous_masks: &[i32] = &[];
+    let mut context = RenderContext {
+        surface,
+        scene,
+        plan: &plan,
+        positions,
+        textures,
+        mask: &mut mask,
+        previous_masks: &mut previous_masks,
+    };
+    render_items(&plan.root, &mut pixels, &mut context)?;
     Ok(Frame {
         width,
         height,
         pixels,
     })
+}
+
+struct RenderContext<'a, 'b> {
+    surface: Surface,
+    scene: &'a Scene<'b>,
+    plan: &'a RenderPlan,
+    positions: &'a [Vec<Point>],
+    textures: &'a [Texture],
+    mask: &'a mut Vec<u8>,
+    previous_masks: &'a mut &'a [i32],
+}
+
+fn prepare_mask<'a, 'b>(masks: &'a [i32], context: &mut RenderContext<'a, 'b>) -> Result<()> {
+    if masks.is_empty() || masks == *context.previous_masks {
+        return Ok(());
+    }
+    let count = context.surface.width * context.surface.height;
+    context.mask.resize(count, 0);
+    context.mask.fill(0);
+    for &mask_index in masks {
+        let mask_index = usize::try_from(mask_index)
+            .map_err(|_| Error::Invalid("invalid clipping mask index"))?;
+        let source = context
+            .scene
+            .meshes
+            .get(mask_index)
+            .ok_or(Error::Invalid("invalid clipping mask index"))?;
+        let texture = texture_for(context.textures, source)?;
+        context
+            .surface
+            .draw(source, &context.positions[mask_index], |offset, uv| {
+                let alpha = texture.sample(uv)[3];
+                context.mask[offset] =
+                    byte(alpha + (1.0 - alpha) * f32::from(context.mask[offset]) / 255.0);
+            })?;
+    }
+    *context.previous_masks = masks;
+    Ok(())
+}
+
+fn mask_coverage(masks: &[i32], flags: u8, mask: &[u8], offset: usize) -> f32 {
+    if masks.is_empty() {
+        1.0
+    } else {
+        let value = if flags & INVERTED_MASK_FLAG == 0 {
+            mask[offset]
+        } else {
+            255 - mask[offset]
+        };
+        f32::from(value) / 255.0
+    }
+}
+
+fn render_items<'a, 'b>(
+    items: &[RenderItem],
+    target: &mut [u8],
+    context: &mut RenderContext<'a, 'b>,
+) -> Result<()> {
+    let count = context.surface.width * context.surface.height;
+    for &item in items {
+        match item {
+            RenderItem::Drawable(index) => {
+                let mesh = &context.scene.meshes[index];
+                prepare_mask(mesh.masks, context)?;
+                let texture = texture_for(context.textures, mesh)?;
+                let mask_ref: &[u8] = context.mask;
+                context
+                    .surface
+                    .draw(mesh, &context.positions[index], |offset, uv| {
+                        let coverage = mask_coverage(mesh.masks, mesh.flags, mask_ref, offset);
+                        if coverage > 0.0 {
+                            let source = texture.sample(uv);
+                            let pixel_offset = offset * 4;
+                            composite_bgra(
+                                &mut target[pixel_offset..pixel_offset + 4],
+                                source,
+                                coverage,
+                                mesh.opacity,
+                                mesh.multiply,
+                                mesh.screen,
+                                mesh.blend,
+                            );
+                        }
+                    })?;
+            }
+            RenderItem::Offscreen(offscreen_index) => {
+                let mut offscreen_pixels = vec![0; count * 4];
+                render_items(
+                    &context.plan.offscreens[offscreen_index],
+                    &mut offscreen_pixels,
+                    context,
+                )?;
+                let offscreen = &context.scene.offscreens[offscreen_index];
+                prepare_mask(offscreen.masks, context)?;
+                let mask_ref: &[u8] = context.mask;
+                for offset in 0..count {
+                    let pixel_offset = offset * 4;
+                    let src = &offscreen_pixels[pixel_offset..pixel_offset + 4];
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let coverage =
+                        mask_coverage(offscreen.masks, offscreen.flags, mask_ref, offset);
+                    if coverage > 0.0 {
+                        let source = [
+                            f32::from(src[0]) / 255.0,
+                            f32::from(src[1]) / 255.0,
+                            f32::from(src[2]) / 255.0,
+                            f32::from(src[3]) / 255.0,
+                        ];
+                        composite_bgra(
+                            &mut target[pixel_offset..pixel_offset + 4],
+                            source,
+                            coverage,
+                            offscreen.opacity,
+                            offscreen.multiply,
+                            offscreen.screen,
+                            offscreen.blend,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn texture_for<'a>(textures: &'a [Texture], mesh: &Mesh<'_>) -> Result<&'a Texture> {
@@ -226,7 +347,10 @@ impl Surface {
                 points[index] = *positions
                     .get(vertex)
                     .ok_or(Error::Invalid("invalid drawable vertex index"))?;
-                uvs[index] = mesh.uvs[vertex];
+                uvs[index] = *mesh
+                    .uvs
+                    .get(vertex)
+                    .ok_or(Error::Invalid("invalid drawable UV index"))?;
             }
             let area = edge(points[0], points[1], points[2]);
             if !area.is_finite() || area == 0.0 {
@@ -278,33 +402,208 @@ fn byte(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn composite(destination: &mut [u8], source: [f32; 4], mask: f32, mesh: &Mesh<'_>) {
-    let opacity = mesh.opacity.clamp(0.0, 1.0) * mask;
-    let alpha = source[3] * opacity;
-    let destination_alpha = f32::from(destination[3]) / 255.0;
-    let output_alpha = if mesh.flags & 3 != 0 {
-        destination_alpha
-    } else {
-        alpha + destination_alpha * (1.0 - alpha)
+pub(crate) fn composite_bgra(
+    destination: &mut [u8],
+    source: [f32; 4],
+    mask: f32,
+    opacity: f32,
+    multiply: [f32; 4],
+    screen: [f32; 4],
+    blend: ColorBlendMode,
+) {
+    let opacity = opacity.clamp(0.0, 1.0) * mask;
+    let src_a = (source[3] * opacity).clamp(0.0, 1.0);
+    let tint = |channel: f32, mul: f32, scr: f32| {
+        let multiplied = channel * mul;
+        (multiplied + (source[3] - multiplied) * scr) * opacity
     };
-    for channel in 0..3 {
-        let rgb = 2 - channel;
-        let multiplied = source[channel] * mesh.multiply[rgb];
-        let source_color = (multiplied + (source[3] - multiplied) * mesh.screen[rgb]) * opacity;
-        let background = f32::from(destination[channel]) / 255.0;
-        let color = match mesh.flags & 3 {
-            1 => source_color + background,
-            2 => source_color * background + background * (1.0 - alpha),
-            _ => source_color + background * (1.0 - alpha),
-        };
-        destination[channel] = byte(color.min(output_alpha));
+    let src_rgb = [
+        tint(source[2], multiply[0], screen[0]),
+        tint(source[1], multiply[1], screen[1]),
+        tint(source[0], multiply[2], screen[2]),
+    ];
+    let dst_a = f32::from(destination[3]) / 255.0;
+    let dst_rgb = [
+        f32::from(destination[2]) / 255.0,
+        f32::from(destination[1]) / 255.0,
+        f32::from(destination[0]) / 255.0,
+    ];
+    let (out_rgb, out_a) = blend_premultiplied(dst_rgb, dst_a, src_rgb, src_a, blend);
+    destination[0] = byte(out_rgb[2].min(out_a));
+    destination[1] = byte(out_rgb[1].min(out_a));
+    destination[2] = byte(out_rgb[0].min(out_a));
+    destination[3] = byte(out_a);
+}
+
+pub(crate) fn blend_premultiplied(
+    dst_rgb: [f32; 3],
+    dst_a: f32,
+    src_rgb: [f32; 3],
+    src_a: f32,
+    blend: ColorBlendMode,
+) -> ([f32; 3], f32) {
+    match blend {
+        ColorBlendMode::Normal => {
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            let out_rgb = [0, 1, 2].map(|i| src_rgb[i] + dst_rgb[i] * (1.0 - src_a));
+            (out_rgb, out_a)
+        }
+        ColorBlendMode::AddCompatible => {
+            let out_a = dst_a;
+            let out_rgb = [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i]).min(out_a));
+            (out_rgb, out_a)
+        }
+        ColorBlendMode::MultiplyCompatible => {
+            let out_a = dst_a;
+            let out_rgb = [0, 1, 2].map(|i| src_rgb[i] * dst_rgb[i] + dst_rgb[i] * (1.0 - src_a));
+            (out_rgb, out_a)
+        }
+        ColorBlendMode::AddGlow => {
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            let out_rgb = [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i]).min(out_a));
+            (out_rgb, out_a)
+        }
+        _ => {
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            if src_a <= 0.0 || dst_a <= 0.0 {
+                let out_rgb = [0, 1, 2].map(|i| src_rgb[i] + dst_rgb[i] * (1.0 - src_a));
+                return (out_rgb, out_a);
+            }
+            let cb = dst_rgb.map(|c| (c / dst_a).clamp(0.0, 1.0));
+            let cs = src_rgb.map(|c| (c / src_a).clamp(0.0, 1.0));
+            let blended = blend_straight(cb, cs, blend);
+            let out_rgb = [0, 1, 2].map(|i| {
+                (1.0 - dst_a) * src_rgb[i] + (1.0 - src_a) * dst_rgb[i] + src_a * dst_a * blended[i]
+            });
+            (out_rgb, out_a)
+        }
     }
-    destination[3] = byte(output_alpha);
+}
+
+fn blend_straight(cb: [f32; 3], cs: [f32; 3], blend: ColorBlendMode) -> [f32; 3] {
+    match blend {
+        ColorBlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        ColorBlendMode::Color => set_lum(cs, lum(cb)),
+        _ => [0, 1, 2].map(|i| blend_channel(cb[i], cs[i], blend)),
+    }
+}
+
+fn blend_channel(b: f32, s: f32, blend: ColorBlendMode) -> f32 {
+    match blend {
+        ColorBlendMode::Normal => s,
+        ColorBlendMode::Add => (b + s).min(1.0),
+        ColorBlendMode::Darken => b.min(s),
+        ColorBlendMode::Multiply => b * s,
+        ColorBlendMode::ColorBurn => {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }
+        ColorBlendMode::LinearBurn => (b + s - 1.0).max(0.0),
+        ColorBlendMode::Lighten => b.max(s),
+        ColorBlendMode::Screen => b + s - b * s,
+        ColorBlendMode::ColorDodge => {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }
+        ColorBlendMode::Overlay => {
+            if b <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        ColorBlendMode::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        ColorBlendMode::HardLight => {
+            if s <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        ColorBlendMode::LinearLight => (b + 2.0 * s - 1.0).clamp(0.0, 1.0),
+        ColorBlendMode::AddCompatible
+        | ColorBlendMode::MultiplyCompatible
+        | ColorBlendMode::AddGlow
+        | ColorBlendMode::Hue
+        | ColorBlendMode::Color => s,
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut out = c;
+    if n < 0.0 && l > n {
+        let scale = l / (l - n);
+        out = out.map(|v| l + (v - l) * scale);
+    }
+    if x > 1.0 && x > l {
+        let scale = (1.0 - l) / (x - l);
+        out = out.map(|v| l + (v - l) * scale);
+    }
+    out.map(|v| v.clamp(0.0, 1.0))
+}
+
+fn set_lum(c: [f32; 3], target_lum: f32) -> [f32; 3] {
+    let d = target_lum - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], target_sat: f32) -> [f32; 3] {
+    let mut idx = [0usize, 1, 2];
+    if c[idx[0]] > c[idx[1]] {
+        idx.swap(0, 1);
+    }
+    if c[idx[1]] > c[idx[2]] {
+        idx.swap(1, 2);
+    }
+    if c[idx[0]] > c[idx[1]] {
+        idx.swap(0, 1);
+    }
+    let (min_i, mid_i, max_i) = (idx[0], idx[1], idx[2]);
+    let mut out = [0.0; 3];
+    let range = c[max_i] - c[min_i];
+    if range > 0.0 {
+        out[mid_i] = ((c[mid_i] - c[min_i]) * target_sat) / range;
+        out[max_i] = target_sat;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Offscreen;
 
     #[test]
     fn cubism_uvs_start_at_bottom_left() {
@@ -343,6 +642,8 @@ mod tests {
             masks: &[],
             multiply: [1.0; 4],
             screen: [0.0; 4],
+            blend: ColorBlendMode::Normal,
+            parent_part: None,
         };
         let mut pixels = [0; 4];
         Surface {
@@ -352,5 +653,199 @@ mod tests {
         .draw(&mesh, &quad, |offset, _| pixels[offset] += 1)
         .unwrap();
         assert_eq!(pixels, [1; 4]);
+    }
+
+    fn full_quad() -> ([Point; 4], [Point; 4], [u16; 6]) {
+        let pos = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 4.0, y: 0.0 },
+            Point { x: 4.0, y: 4.0 },
+            Point { x: 0.0, y: 4.0 },
+        ];
+        let uv = [
+            Point { x: 0.0, y: 1.0 },
+            Point { x: 1.0, y: 1.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 0.0, y: 0.0 },
+        ];
+        (pos, uv, [0, 1, 2, 0, 2, 3])
+    }
+
+    fn solid_tex(r: u8, g: u8, b: u8, a: u8) -> Texture {
+        let p = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+        Texture::from_premultiplied_bgra(1, 1, vec![[p(b), p(g), p(r), a]])
+    }
+
+    #[test]
+    fn all_blend_modes_preserve_premultiplied_bounds_and_expected_semantics() {
+        let dst = [0.6, 0.3, 0.2];
+        let dst_a = 0.8;
+        let src = [0.3, 0.4, 0.25];
+        let src_a = 0.5;
+        for mode in ColorBlendMode::ALL {
+            let (out_rgb, out_a) = blend_premultiplied(dst, dst_a, src, src_a, mode);
+            assert!((0.0..=1.0).contains(&out_a), "{mode:?} out_a={out_a}");
+            for ch in out_rgb {
+                assert!(
+                    (0.0..=out_a + 1e-5).contains(&ch),
+                    "{mode:?} ch={ch} > out_a={out_a}"
+                );
+            }
+        }
+
+        // Compare Add vs AddGlow vs AddCompatible on semi-transparent source & backdrop.
+        let (add_rgb, add_a) =
+            blend_premultiplied([0.5; 3], 1.0, [0.4; 3], 0.5, ColorBlendMode::Add);
+        let (glow_rgb, glow_a) =
+            blend_premultiplied([0.5; 3], 1.0, [0.4; 3], 0.5, ColorBlendMode::AddGlow);
+        assert!((add_a - 1.0).abs() < 1e-6);
+        assert!((glow_a - 1.0).abs() < 1e-6);
+        // Add: 0.5 * 0.5 + 0.5 * min(0.5 + 0.8, 1.0) = 0.75; AddGlow: min(0.5 + 0.4, 1.0) = 0.90.
+        assert!((add_rgb[0] - 0.75).abs() < 1e-5);
+        assert!((glow_rgb[0] - 0.90).abs() < 1e-5);
+
+        // AddCompatible preserves 0 alpha on transparent backdrop; AddGlow outputs src alpha.
+        let (compat_rgb, compat_a) =
+            blend_premultiplied([0.0; 3], 0.0, [0.4; 3], 0.5, ColorBlendMode::AddCompatible);
+        let (glow_t_rgb, glow_t_a) =
+            blend_premultiplied([0.0; 3], 0.0, [0.4; 3], 0.5, ColorBlendMode::AddGlow);
+        assert_eq!(compat_a, 0.0);
+        assert_eq!(compat_rgb, [0.0; 3]);
+        assert!((glow_t_a - 0.5).abs() < 1e-6);
+        assert!((glow_t_rgb[0] - 0.4).abs() < 1e-6);
+
+        // Hue and Color non-separable edge cases: Color preserves target lum, Hue preserves target sat & lum.
+        let (color_rgb, _) = blend_premultiplied(
+            [0.5, 0.5, 0.5],
+            1.0,
+            [1.0, 0.0, 0.0],
+            1.0,
+            ColorBlendMode::Color,
+        );
+        assert!((lum(color_rgb) - 0.5).abs() < 1e-4);
+        let (hue_rgb, _) = blend_premultiplied(
+            [0.5, 0.5, 0.5],
+            1.0,
+            [1.0, 0.0, 0.0],
+            1.0,
+            ColorBlendMode::Hue,
+        );
+        assert!((hue_rgb[0] - 0.5).abs() < 1e-4 && (hue_rgb[1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cpu_offscreen_handles_opacity_tint_mask_and_nesting() {
+        let (pos, uv, idx) = full_quad();
+        let half_pos = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 2.0, y: 0.0 },
+            Point { x: 2.0, y: 4.0 },
+            Point { x: 0.0, y: 4.0 },
+        ];
+        // Textures: 0=red backdrop, 1=white, 2=blue, 3=mask (left half opaque)
+        let textures = [
+            solid_tex(200, 100, 50, 255),
+            solid_tex(255, 255, 255, 255),
+            solid_tex(0, 128, 255, 255),
+            solid_tex(255, 255, 255, 255),
+        ];
+        let scene = Scene {
+            meshes: vec![
+                // 0: Root opaque backdrop
+                Mesh {
+                    order: 0,
+                    flags: 0,
+                    visible: true,
+                    texture: 0,
+                    opacity: 1.0,
+                    positions: &pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: Some(0),
+                },
+                // 1: Inside offscreen 0 -> draws opaque white, later tinted & masked at offscreen level
+                Mesh {
+                    order: 1,
+                    flags: 0,
+                    visible: true,
+                    texture: 1,
+                    opacity: 1.0,
+                    positions: &pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: Some(1),
+                },
+                // 2: Inside nested offscreen 1 -> drawn over mesh 1 inside offscreen 0
+                Mesh {
+                    order: 2,
+                    flags: 0,
+                    visible: true,
+                    texture: 2,
+                    opacity: 0.5,
+                    positions: &pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Screen,
+                    parent_part: Some(2),
+                },
+                // 3: Invisible mask mesh covering left 2 columns (x in 0..2)
+                Mesh {
+                    order: 3,
+                    flags: 0,
+                    visible: false,
+                    texture: 3,
+                    opacity: 1.0,
+                    positions: &half_pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: Some(0),
+                },
+            ],
+            offscreens: vec![
+                Offscreen {
+                    blend: ColorBlendMode::Multiply,
+                    opacity: 0.5,
+                    owner_part: 1,
+                    multiply: [0.8, 0.6, 0.4, 1.0],
+                    screen: [0.0; 4],
+                    masks: &[3],
+                    flags: INVERTED_MASK_FLAG, // applies to RIGHT half (x in 2..4)!
+                },
+                Offscreen {
+                    blend: ColorBlendMode::Normal,
+                    opacity: 1.0,
+                    owner_part: 2,
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    masks: &[],
+                    flags: 0,
+                },
+            ],
+            part_parents: vec![None, Some(0), Some(1)],
+            part_offscreens: vec![None, Some(0), Some(1)],
+        };
+        let positions: Vec<Vec<Point>> =
+            scene.meshes.iter().map(|m| m.positions.to_vec()).collect();
+        let frame = render_scene(&scene, &positions, &textures, 4, 4).unwrap();
+        // Left half (x=0, masked out by inverted mask) equals unblended backdrop [50, 100, 200, 255].
+        assert_eq!(&frame.pixels[0..4], &[50, 100, 200, 255]);
+        // Right half (x=2) was blended with Multiply @ 0.5 opacity, so it is darker than backdrop.
+        let right = &frame.pixels[2 * 4..2 * 4 + 4];
+        assert!(right[2] < 200 && right[3] == 255);
     }
 }

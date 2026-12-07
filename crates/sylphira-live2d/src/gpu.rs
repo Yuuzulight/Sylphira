@@ -7,8 +7,9 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu::*;
 
-use crate::core::{Mesh, Model};
+use crate::core::Model;
 use crate::raster::Texture as Atlas;
+use crate::scene::{INVERTED_MASK_FLAG, Mesh, Point, RenderItem, RenderPlan, Scene};
 use crate::{Error, Live2dModel, Result};
 
 pub const OUTPUT_FORMAT: TextureFormat = TextureFormat::Bgra8Unorm;
@@ -21,6 +22,7 @@ struct Vertex {
     uv: [f32; 2],
     multiply: [f32; 4],
     screen: [f32; 4],
+    mode: u32,
 }
 
 struct Draw {
@@ -30,34 +32,60 @@ struct Draw {
     blend: usize,
 }
 
+struct OffscreenTarget {
+    texture: Texture,
+    view: TextureView,
+    bind_group: BindGroup,
+}
+
 struct Target {
     texture: Texture,
     view: TextureView,
+    working_texture: Texture,
     working: TextureView,
     finish_source: BindGroup,
     mask: TextureView,
-    clipping: BindGroup,
+    backdrop_texture: Texture,
+    backdrop: TextureView,
+    backdrop_ready: bool,
+    compositor_inputs: BindGroup,
+    offscreens: Vec<OffscreenTarget>,
     size: Extent3d,
+}
+
+struct Pipelines {
+    mask_layout: BindGroupLayout,
+    compositor_layout: BindGroupLayout,
+    mask: RenderPipeline,
+    finish: RenderPipeline,
+    plain: [RenderPipeline; 3],
+    clipped: [RenderPipeline; 3],
+    plain_ext: RenderPipeline,
+    clipped_ext: RenderPipeline,
+    offscreen_plain: [RenderPipeline; 3],
+    offscreen_clipped: [RenderPipeline; 3],
+    offscreen_plain_ext: RenderPipeline,
+    offscreen_clipped_ext: RenderPipeline,
+}
+
+pub(crate) struct Renderer {
+    device: Device,
+    queue: Queue,
+    atlases: Vec<BindGroup>,
+    target: Target,
+    pipelines: Pipelines,
+    vertices: Vec<Vertex>,
+    indices: Vec<u16>,
+    draws: Vec<Draw>,
+    offscreen_vertices: Vec<Option<u32>>,
+    vertex_buffer: Buffer,
+    index_buffer: Buffer,
 }
 
 /// A Live2D model with uploaded mipmapped textures and reusable frame surfaces.
 pub struct GpuAvatar {
     model: Model,
-    device: Device,
-    queue: Queue,
-    atlases: Vec<BindGroup>,
-    target: Target,
-    mask_layout: BindGroupLayout,
-    mask_pipeline: RenderPipeline,
-    finish_pipeline: RenderPipeline,
-    plain: [RenderPipeline; 3],
-    clipped: [RenderPipeline; 3],
-    vertices: Vec<Vertex>,
-    indices: Vec<u16>,
-    draws: Vec<Draw>,
-    order: Vec<usize>,
-    vertex_buffer: Buffer,
-    index_buffer: Buffer,
+    renderer: Renderer,
 }
 
 impl GpuAvatar {
@@ -73,92 +101,8 @@ impl GpuAvatar {
         let Live2dModel {
             model, textures, ..
         } = model;
-        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Live2D atlas"),
-            entries: &[
-                texture_binding(0, true),
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let mask_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Live2D clipping"),
-            entries: &[texture_binding(0, false)],
-        });
-        let target = Target::new(device, &mask_layout, width, height)?;
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("Live2D atlas sampler"),
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            ..Default::default()
-        });
-        let atlases = textures
-            .iter()
-            .map(|texture| upload_atlas(device, queue, &layout, &sampler, texture))
-            .collect::<Result<_>>()?;
-        let shader = device.create_shader_module(include_wgsl!("live2d.wgsl"));
-        let plain_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Live2D atlas pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let clipped_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Live2D clipped pipeline layout"),
-            bind_group_layouts: &[&layout, &mask_layout],
-            push_constant_ranges: &[],
-        });
-        let mask_pipeline = pipeline(
-            device,
-            &plain_layout,
-            &shader,
-            "mask",
-            MASK_FORMAT,
-            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
-        let finish_pipeline = finish_pipeline(device, &mask_layout, &shader);
-        let plain = std::array::from_fn(|mode| {
-            pipeline(
-                device,
-                &plain_layout,
-                &shader,
-                "plain",
-                OUTPUT_FORMAT,
-                blend(mode),
-            )
-        });
-        let clipped = std::array::from_fn(|mode| {
-            pipeline(
-                device,
-                &clipped_layout,
-                &shader,
-                "clipped",
-                OUTPUT_FORMAT,
-                blend(mode),
-            )
-        });
-        Ok(Self {
-            model,
-            device: device.clone(),
-            queue: queue.clone(),
-            atlases,
-            target,
-            mask_layout,
-            mask_pipeline,
-            finish_pipeline,
-            plain,
-            clipped,
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            draws: Vec::new(),
-            order: Vec::new(),
-            vertex_buffer: mesh_buffer(device, 4096, BufferUsages::VERTEX),
-            index_buffer: mesh_buffer(device, 4096, BufferUsages::INDEX),
-        })
+        let renderer = Renderer::new(&textures, device, queue, width, height)?;
+        Ok(Self { model, renderer })
     }
 
     pub fn set_parameter(&mut self, name: &str, value: f32) -> Result<bool> {
@@ -187,14 +131,226 @@ impl GpuAvatar {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if self.target.size.width != width || self.target.size.height != height {
-            self.target = Target::new(&self.device, &self.mask_layout, width, height)?;
-        }
-        Ok(())
+        self.renderer.resize(width, height)
     }
 
     /// The premultiplied transparent frame on the GPU. Subsequent renders use
     /// the same texture until a resize replaces it.
+    pub fn texture(&self) -> &Texture {
+        self.renderer.texture()
+    }
+
+    pub fn texture_view(&self) -> &TextureView {
+        self.renderer.texture_view()
+    }
+
+    /// Submits the current pose. Work using its texture can be submitted to
+    /// the same queue immediately, in order, without waiting on the CPU.
+    pub fn render(&mut self) -> Result<SubmissionIndex> {
+        let canvas = self.model.canvas()?;
+        let scene = self.model.scene()?;
+        let width = self.renderer.target.size.width as f32;
+        let height = self.renderer.target.size.height as f32;
+        let scale = (width / canvas.size.x).min(height / canvas.size.y);
+        let unit = canvas.pixels_per_unit * scale;
+        let origin_x = (canvas.origin.x - canvas.size.x * 0.5) * scale;
+        let origin_y = (canvas.size.y * 0.5 - canvas.origin.y) * scale;
+        self.renderer.render_scene(&scene, |p| {
+            [
+                (origin_x + p.x * unit) * 2.0 / width,
+                (origin_y + p.y * unit) * 2.0 / height,
+            ]
+        })
+    }
+}
+
+impl Renderer {
+    pub fn new(
+        textures: &[Atlas],
+        device: &Device,
+        queue: &Queue,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let atlas_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Live2D atlas"),
+            entries: &[
+                texture_binding(0, true),
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let mask_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Live2D single texture"),
+            entries: &[texture_binding(0, false)],
+        });
+        let compositor_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Live2D compositor inputs"),
+            entries: &[texture_binding(0, false), texture_binding(1, false)],
+        });
+        let target = Target::new(device, &mask_layout, &compositor_layout, width, height)?;
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Live2D atlas sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let atlases = textures
+            .iter()
+            .map(|texture| upload_atlas(device, queue, &atlas_layout, &sampler, texture))
+            .collect::<Result<_>>()?;
+        let shader = device.create_shader_module(include_wgsl!("live2d.wgsl"));
+
+        let plain_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Live2D atlas pipeline layout"),
+            bind_group_layouts: &[&atlas_layout],
+            push_constant_ranges: &[],
+        });
+        let clipped_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Live2D clipped pipeline layout"),
+            bind_group_layouts: &[&atlas_layout, &compositor_layout],
+            push_constant_ranges: &[],
+        });
+        let offscreen_plain_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Live2D offscreen plain pipeline layout"),
+            bind_group_layouts: &[&mask_layout],
+            push_constant_ranges: &[],
+        });
+        let offscreen_compositor_layout =
+            device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("Live2D offscreen compositor pipeline layout"),
+                bind_group_layouts: &[&mask_layout, &compositor_layout],
+                push_constant_ranges: &[],
+            });
+
+        let mask = pipeline(
+            device,
+            &plain_layout,
+            &shader,
+            "mask",
+            MASK_FORMAT,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        let finish = finish_pipeline(device, &mask_layout, &shader);
+        let plain = std::array::from_fn(|mode| {
+            pipeline(
+                device,
+                &plain_layout,
+                &shader,
+                "plain",
+                OUTPUT_FORMAT,
+                Some(blend(mode)),
+            )
+        });
+        let clipped = std::array::from_fn(|mode| {
+            pipeline(
+                device,
+                &clipped_layout,
+                &shader,
+                "clipped",
+                OUTPUT_FORMAT,
+                Some(blend(mode)),
+            )
+        });
+        let plain_ext = pipeline(
+            device,
+            &clipped_layout,
+            &shader,
+            "plain_ext",
+            OUTPUT_FORMAT,
+            None,
+        );
+        let clipped_ext = pipeline(
+            device,
+            &clipped_layout,
+            &shader,
+            "clipped_ext",
+            OUTPUT_FORMAT,
+            None,
+        );
+        let offscreen_plain = std::array::from_fn(|mode| {
+            pipeline(
+                device,
+                &offscreen_plain_layout,
+                &shader,
+                "offscreen_plain",
+                OUTPUT_FORMAT,
+                Some(blend(mode)),
+            )
+        });
+        let offscreen_clipped = std::array::from_fn(|mode| {
+            pipeline(
+                device,
+                &offscreen_compositor_layout,
+                &shader,
+                "offscreen_clipped",
+                OUTPUT_FORMAT,
+                Some(blend(mode)),
+            )
+        });
+        let offscreen_plain_ext = pipeline(
+            device,
+            &offscreen_compositor_layout,
+            &shader,
+            "offscreen_plain_ext",
+            OUTPUT_FORMAT,
+            None,
+        );
+        let offscreen_clipped_ext = pipeline(
+            device,
+            &offscreen_compositor_layout,
+            &shader,
+            "offscreen_clipped_ext",
+            OUTPUT_FORMAT,
+            None,
+        );
+
+        Ok(Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            atlases,
+            target,
+            pipelines: Pipelines {
+                mask_layout,
+                compositor_layout,
+                mask,
+                finish,
+                plain,
+                clipped,
+                plain_ext,
+                clipped_ext,
+                offscreen_plain,
+                offscreen_clipped,
+                offscreen_plain_ext,
+                offscreen_clipped_ext,
+            },
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            draws: Vec::new(),
+            offscreen_vertices: Vec::new(),
+            vertex_buffer: mesh_buffer(device, 4096, BufferUsages::VERTEX),
+            index_buffer: mesh_buffer(device, 4096, BufferUsages::INDEX),
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.target.size.width != width || self.target.size.height != height {
+            self.target = Target::new(
+                &self.device,
+                &self.pipelines.mask_layout,
+                &self.pipelines.compositor_layout,
+                width,
+                height,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn texture(&self) -> &Texture {
         &self.target.texture
     }
@@ -203,36 +359,39 @@ impl GpuAvatar {
         &self.target.view
     }
 
-    /// Submits the current pose. Work using its texture can be submitted to
-    /// the same queue immediately, in order, without waiting on the CPU.
-    pub fn render(&mut self) -> Result<SubmissionIndex> {
-        let canvas = self.model.canvas()?;
-        let meshes = self.model.meshes()?;
-        let width = self.target.size.width as f32;
-        let height = self.target.size.height as f32;
-        let scale = (width / canvas.size.x).min(height / canvas.size.y);
-        let unit = canvas.pixels_per_unit * scale;
-        let origin_x = (canvas.origin.x - canvas.size.x * 0.5) * scale;
-        let origin_y = (canvas.size.y * 0.5 - canvas.origin.y) * scale;
+    pub fn render_scene(
+        &mut self,
+        scene: &Scene<'_>,
+        mut map_position: impl FnMut(Point) -> [f32; 2],
+    ) -> Result<SubmissionIndex> {
+        let plan = scene.render_plan()?;
+        self.target
+            .ensure_offscreens(&self.device, &self.pipelines.mask_layout, plan.max_depth);
+
+        let needs_backdrop = plan_uses_extended_blend(scene, &plan);
+        if needs_backdrop {
+            self.target
+                .ensure_backdrop(&self.device, &self.pipelines.compositor_layout);
+        }
 
         self.vertices.clear();
         self.indices.clear();
         self.draws.clear();
-        self.order.clear();
-        for (index, mesh) in meshes.iter().enumerate() {
+        self.offscreen_vertices.clear();
+        self.offscreen_vertices.resize(scene.offscreens.len(), None);
+
+        for mesh in &scene.meshes {
             let draw = draw_info(
                 mesh,
                 self.vertices.len(),
                 self.indices.len(),
                 self.atlases.len(),
-                meshes.len(),
+                scene.meshes.len(),
             )?;
+            let mode = mesh.blend.as_u32();
             self.vertices
-                .extend(mesh.positions.iter().zip(mesh.uvs).map(|(p, uv)| Vertex {
-                    position: [
-                        (origin_x + p.x * unit) * 2.0 / width,
-                        (origin_y + p.y * unit) * 2.0 / height,
-                    ],
+                .extend(mesh.positions.iter().zip(mesh.uvs).map(|(&p, &uv)| Vertex {
+                    position: map_position(p),
                     uv: [uv.x, 1.0 - uv.y],
                     multiply: [
                         mesh.multiply[0],
@@ -244,17 +403,52 @@ impl GpuAvatar {
                         mesh.screen[0],
                         mesh.screen[1],
                         mesh.screen[2],
-                        f32::from(mesh.flags & 8 != 0),
+                        f32::from(mesh.flags & INVERTED_MASK_FLAG != 0),
                     ],
+                    mode,
                 }));
             self.indices.extend_from_slice(mesh.indices);
             self.draws.push(draw);
-            if mesh.visible && mesh.opacity > 0.0 && !mesh.indices.is_empty() {
-                self.order.push(index);
+        }
+
+        for (index, offscreen) in scene.offscreens.iter().enumerate() {
+            if offscreen
+                .masks
+                .iter()
+                .any(|&mask_index| mask_index < 0 || mask_index as usize >= scene.meshes.len())
+            {
+                return Err(Error::Invalid("invalid Live2D offscreen mask index"));
+            }
+            if plan.offscreens[index].is_empty() {
+                continue;
+            }
+            let base = u32::try_from(self.vertices.len())
+                .map_err(|_| Error::Invalid("Live2D vertex limit exceeded"))?;
+            self.offscreen_vertices[index] = Some(base);
+            let multiply = [
+                offscreen.multiply[0],
+                offscreen.multiply[1],
+                offscreen.multiply[2],
+                offscreen.opacity.clamp(0.0, 1.0),
+            ];
+            let screen = [
+                offscreen.screen[0],
+                offscreen.screen[1],
+                offscreen.screen[2],
+                f32::from(offscreen.flags & INVERTED_MASK_FLAG != 0),
+            ];
+            let mode = offscreen.blend.as_u32();
+            for position in [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]] {
+                self.vertices.push(Vertex {
+                    position,
+                    uv: [0.0, 0.0],
+                    multiply,
+                    screen,
+                    mode,
+                });
             }
         }
-        self.order
-            .sort_unstable_by_key(|&index| (meshes[index].order, index));
+
         upload_mesh(
             &self.device,
             &self.queue,
@@ -273,60 +467,197 @@ impl GpuAvatar {
             BufferUsages::INDEX,
             cast_slice(&self.indices),
         )?;
+
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("Live2D render"),
             });
 
-        let mut clear = true;
-        let mut last_mask = &[][..];
-        let mut visible = self.order.as_slice();
-        while let Some((&head, _)) = visible.split_first() {
-            let masks = meshes[head].masks;
-            if !masks.is_empty() && masks != last_mask {
-                let mut pass = begin_pass(&mut encoder, &self.target.mask, true);
-                self.bind_geometry(&mut pass);
-                pass.set_pipeline(&self.mask_pipeline);
-                for &index in masks {
-                    self.draw(&mut pass, index as usize);
-                }
-                last_mask = masks;
-            }
+        let state = PassState {
+            scene,
+            plan: &plan,
+            atlases: &self.atlases,
+            target: &self.target,
+            pipelines: &self.pipelines,
+            draws: &self.draws,
+            offscreen_vertices: &self.offscreen_vertices,
+            vertex_buffer: &self.vertex_buffer,
+            index_buffer: &self.index_buffer,
+        };
+        let mut last_mask: &[i32] = &[];
+        state.render_surface(&mut encoder, 0, &plan.root, &mut last_mask);
 
-            let run = visible
-                .iter()
-                .take_while(|&&index| {
-                    let candidate = meshes[index].masks;
-                    candidate.is_empty() || candidate == last_mask
-                })
-                .count();
-            let (batch, tail) = visible.split_at(run);
-            let mut pass = begin_pass(&mut encoder, &self.target.working, clear);
-            self.bind_geometry(&mut pass);
-            for &index in batch {
-                let draw = &self.draws[index];
-                if meshes[index].masks.is_empty() {
-                    pass.set_pipeline(&self.plain[draw.blend]);
-                } else {
-                    pass.set_pipeline(&self.clipped[draw.blend]);
-                    pass.set_bind_group(1, &self.target.clipping, &[]);
-                }
-                self.draw(&mut pass, index);
-            }
-            clear = false;
-            visible = tail;
-        }
-        if clear {
-            drop(begin_pass(&mut encoder, &self.target.working, true));
-        }
         {
             let mut pass = begin_pass(&mut encoder, &self.target.view, true);
-            pass.set_pipeline(&self.finish_pipeline);
+            pass.set_pipeline(&self.pipelines.finish);
             pass.set_bind_group(0, &self.target.finish_source, &[]);
             pass.draw(0..3, 0..1);
         }
         Ok(self.queue.submit([encoder.finish()]))
+    }
+}
+
+fn plan_uses_extended_blend(scene: &Scene<'_>, plan: &RenderPlan) -> bool {
+    fn check_items(items: &[RenderItem], scene: &Scene<'_>, plan: &RenderPlan) -> bool {
+        items.iter().any(|&item| match item {
+            RenderItem::Drawable(index) => !scene.meshes[index].blend.is_classic(),
+            RenderItem::Offscreen(index) => {
+                !scene.offscreens[index].blend.is_classic()
+                    || check_items(&plan.offscreens[index], scene, plan)
+            }
+        })
+    }
+    check_items(&plan.root, scene, plan)
+}
+
+struct PassState<'a> {
+    scene: &'a Scene<'a>,
+    plan: &'a RenderPlan,
+    atlases: &'a [BindGroup],
+    target: &'a Target,
+    pipelines: &'a Pipelines,
+    draws: &'a [Draw],
+    offscreen_vertices: &'a [Option<u32>],
+    vertex_buffer: &'a Buffer,
+    index_buffer: &'a Buffer,
+}
+
+impl<'a> PassState<'a> {
+    fn render_surface(
+        &self,
+        encoder: &mut CommandEncoder,
+        depth: usize,
+        items: &[RenderItem],
+        last_mask: &mut &'a [i32],
+    ) {
+        let (surface_texture, surface_view) = self.target.surface(depth);
+        let mut clear = true;
+        let mut cursor = 0;
+
+        while cursor < items.len() {
+            match items[cursor] {
+                RenderItem::Offscreen(offscreen_index) => {
+                    self.render_surface(
+                        encoder,
+                        depth + 1,
+                        &self.plan.offscreens[offscreen_index],
+                        last_mask,
+                    );
+                    let offscreen = &self.scene.offscreens[offscreen_index];
+                    self.update_mask(encoder, offscreen.masks, last_mask);
+                    let is_ext = !offscreen.blend.is_classic();
+                    if is_ext {
+                        if clear {
+                            drop(begin_pass(encoder, surface_view, true));
+                            clear = false;
+                        }
+                        self.copy_to_backdrop(encoder, surface_texture);
+                    }
+                    let mut pass = begin_pass(encoder, surface_view, clear);
+                    clear = false;
+                    pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                    let has_mask = !offscreen.masks.is_empty();
+                    let pipeline = match (is_ext, has_mask) {
+                        (false, false) => &self.pipelines.offscreen_plain[offscreen.blend as usize],
+                        (false, true) => {
+                            &self.pipelines.offscreen_clipped[offscreen.blend as usize]
+                        }
+                        (true, false) => &self.pipelines.offscreen_plain_ext,
+                        (true, true) => &self.pipelines.offscreen_clipped_ext,
+                    };
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.target.offscreens[depth].bind_group, &[]);
+                    if is_ext || has_mask {
+                        pass.set_bind_group(1, &self.target.compositor_inputs, &[]);
+                    }
+                    let base = self.offscreen_vertices[offscreen_index]
+                        .expect("active offscreen has fullscreen triangle");
+                    pass.draw(base..base + 3, 0..1);
+                    cursor += 1;
+                }
+                RenderItem::Drawable(head) if !self.scene.meshes[head].blend.is_classic() => {
+                    let mesh = &self.scene.meshes[head];
+                    self.update_mask(encoder, mesh.masks, last_mask);
+                    if clear {
+                        drop(begin_pass(encoder, surface_view, true));
+                        clear = false;
+                    }
+                    self.copy_to_backdrop(encoder, surface_texture);
+                    let mut pass = begin_pass(encoder, surface_view, false);
+                    self.bind_geometry(&mut pass);
+                    pass.set_pipeline(if mesh.masks.is_empty() {
+                        &self.pipelines.plain_ext
+                    } else {
+                        &self.pipelines.clipped_ext
+                    });
+                    pass.set_bind_group(1, &self.target.compositor_inputs, &[]);
+                    self.draw(&mut pass, head);
+                    cursor += 1;
+                }
+                RenderItem::Drawable(head) => {
+                    self.update_mask(encoder, self.scene.meshes[head].masks, last_mask);
+                    let run = items[cursor..]
+                        .iter()
+                        .take_while(|&&item| {
+                            let RenderItem::Drawable(index) = item else {
+                                return false;
+                            };
+                            let candidate = &self.scene.meshes[index];
+                            candidate.blend.is_classic()
+                                && (candidate.masks.is_empty() || candidate.masks == *last_mask)
+                        })
+                        .count();
+                    let batch = &items[cursor..cursor + run];
+                    let mut pass = begin_pass(encoder, surface_view, clear);
+                    clear = false;
+                    self.bind_geometry(&mut pass);
+                    for &item in batch {
+                        let RenderItem::Drawable(index) = item else {
+                            unreachable!("classic drawable batch");
+                        };
+                        let draw = &self.draws[index];
+                        if self.scene.meshes[index].masks.is_empty() {
+                            pass.set_pipeline(&self.pipelines.plain[draw.blend]);
+                        } else {
+                            pass.set_pipeline(&self.pipelines.clipped[draw.blend]);
+                            pass.set_bind_group(1, &self.target.compositor_inputs, &[]);
+                        }
+                        self.draw(&mut pass, index);
+                    }
+                    cursor += run;
+                }
+            }
+        }
+
+        if clear {
+            drop(begin_pass(encoder, surface_view, true));
+        }
+    }
+
+    fn update_mask(
+        &self,
+        encoder: &mut CommandEncoder,
+        masks: &'a [i32],
+        last_mask: &mut &'a [i32],
+    ) {
+        if !masks.is_empty() && masks != *last_mask {
+            let mut pass = begin_pass(encoder, &self.target.mask, true);
+            self.bind_geometry(&mut pass);
+            pass.set_pipeline(&self.pipelines.mask);
+            for &index in masks {
+                self.draw(&mut pass, index as usize);
+            }
+            *last_mask = masks;
+        }
+    }
+
+    fn copy_to_backdrop(&self, encoder: &mut CommandEncoder, source: &Texture) {
+        encoder.copy_texture_to_texture(
+            source.as_image_copy(),
+            self.target.backdrop_texture.as_image_copy(),
+            self.target.size,
+        );
     }
 
     fn bind_geometry(&self, pass: &mut RenderPass<'_>) {
@@ -351,7 +682,6 @@ fn draw_info(
     meshes: usize,
 ) -> Result<Draw> {
     if mesh.texture >= textures
-        || mesh.flags & 3 > 2
         || !mesh.indices.len().is_multiple_of(3)
         || mesh
             .indices
@@ -372,12 +702,18 @@ fn draw_info(
         range: indices as u32..end,
         base_vertex,
         texture: mesh.texture,
-        blend: usize::from(mesh.flags & 3),
+        blend: mesh.blend.as_u32() as usize,
     })
 }
 
 impl Target {
-    fn new(device: &Device, layout: &BindGroupLayout, width: u32, height: u32) -> Result<Self> {
+    fn new(
+        device: &Device,
+        mask_layout: &BindGroupLayout,
+        compositor_layout: &BindGroupLayout,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let limit = device.limits().max_texture_dimension_2d.min(4096);
         if !(1..=limit).contains(&width) || !(1..=limit).contains(&height) {
             return Err(Error::Invalid("unsupported GPU surface dimensions"));
@@ -388,7 +724,7 @@ impl Target {
             depth_or_array_layers: 1,
         };
         let usages = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
-        let texture = texture(
+        let output_texture = texture(
             device,
             size,
             OUTPUT_FORMAT,
@@ -396,34 +732,126 @@ impl Target {
             1,
         );
         let mask = texture_view(device, size, MASK_FORMAT, usages);
-        let clipping = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Live2D clipping"),
-            layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&mask),
-            }],
-        });
-        let view = texture.create_view(&TextureViewDescriptor::default());
-        let working = texture_view(device, size, OUTPUT_FORMAT, usages);
+        let view = output_texture.create_view(&TextureViewDescriptor::default());
+        let working_texture = texture(
+            device,
+            size,
+            OUTPUT_FORMAT,
+            usages | TextureUsages::COPY_SRC,
+            1,
+        );
+        let working = working_texture.create_view(&TextureViewDescriptor::default());
         let finish_source = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Live2D composite source"),
-            layout,
+            layout: mask_layout,
             entries: &[BindGroupEntry {
                 binding: 0,
                 resource: BindingResource::TextureView(&working),
             }],
         });
+        let dummy_size = Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let backdrop_texture = texture(
+            device,
+            dummy_size,
+            OUTPUT_FORMAT,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            1,
+        );
+        let backdrop = backdrop_texture.create_view(&TextureViewDescriptor::default());
+        let compositor_inputs =
+            create_compositor_bind_group(device, compositor_layout, &mask, &backdrop);
         Ok(Self {
-            texture,
+            texture: output_texture,
             view,
+            working_texture,
             working,
             finish_source,
             mask,
-            clipping,
+            backdrop_texture,
+            backdrop,
+            backdrop_ready: false,
+            compositor_inputs,
+            offscreens: Vec::new(),
             size,
         })
     }
+
+    fn ensure_backdrop(&mut self, device: &Device, compositor_layout: &BindGroupLayout) {
+        if self.backdrop_ready {
+            return;
+        }
+        self.backdrop_texture = texture(
+            device,
+            self.size,
+            OUTPUT_FORMAT,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            1,
+        );
+        self.backdrop = self
+            .backdrop_texture
+            .create_view(&TextureViewDescriptor::default());
+        self.compositor_inputs =
+            create_compositor_bind_group(device, compositor_layout, &self.mask, &self.backdrop);
+        self.backdrop_ready = true;
+    }
+
+    fn ensure_offscreens(&mut self, device: &Device, mask_layout: &BindGroupLayout, depth: usize) {
+        let usages = TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC;
+        while self.offscreens.len() < depth {
+            let tex = texture(device, self.size, OUTPUT_FORMAT, usages, 1);
+            let view = tex.create_view(&TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("Live2D offscreen source"),
+                layout: mask_layout,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                }],
+            });
+            self.offscreens.push(OffscreenTarget {
+                texture: tex,
+                view,
+                bind_group,
+            });
+        }
+    }
+
+    fn surface(&self, depth: usize) -> (&Texture, &TextureView) {
+        if depth == 0 {
+            (&self.working_texture, &self.working)
+        } else {
+            let offscreen = &self.offscreens[depth - 1];
+            (&offscreen.texture, &offscreen.view)
+        }
+    }
+}
+
+fn create_compositor_bind_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    mask: &TextureView,
+    backdrop: &TextureView,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Live2D compositor inputs"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(mask),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(backdrop),
+            },
+        ],
+    })
 }
 
 fn texture(
@@ -564,10 +992,10 @@ fn pipeline(
     shader: &ShaderModule,
     entry: &str,
     format: TextureFormat,
-    blend: BlendState,
+    blend: Option<BlendState>,
 ) -> RenderPipeline {
-    const ATTRIBUTES: [VertexAttribute; 4] = vertex_attr_array![
-        0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4
+    const ATTRIBUTES: [VertexAttribute; 5] = vertex_attr_array![
+        0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32
     ];
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some(entry),
@@ -591,7 +1019,7 @@ fn pipeline(
             compilation_options: Default::default(),
             targets: &[Some(ColorTargetState {
                 format,
-                blend: Some(blend),
+                blend,
                 write_mask: ColorWrites::ALL,
             })],
         }),
@@ -719,4 +1147,274 @@ fn upload_mesh(
         queue.write_buffer(buffer, 0, data);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::render_scene;
+    use crate::scene::{ColorBlendMode, Offscreen};
+
+    fn gpu_context() -> Option<(Device, Queue)> {
+        let instance = Instance::new(&InstanceDescriptor::from_env_or_default());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default())).ok()?;
+        pollster::block_on(adapter.request_device(&DeviceDescriptor::default())).ok()
+    }
+
+    fn readback_bgra(device: &Device, queue: &Queue, texture: &Texture) -> Vec<u8> {
+        let size = texture.size();
+        let row = size.width * 4;
+        let stride = row.div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("Live2D test readback"),
+            size: u64::from(stride) * u64::from(size.height),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let submission = queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(MapMode::Read, move |res| {
+            let _ = send.send(res);
+        });
+        device.poll(PollType::wait_for(submission)).unwrap();
+        recv.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(row as usize * size.height as usize);
+        for chunk in mapped.chunks_exact(stride as usize) {
+            out.extend_from_slice(&chunk[..row as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        out
+    }
+
+    fn solid_atlas(r: u8, g: u8, b: u8, a: u8) -> Atlas {
+        let p = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+        Atlas::from_premultiplied_bgra(1, 1, vec![[p(b), p(g), p(r), a]])
+    }
+
+    fn quad_geo() -> ([Point; 4], [Point; 4], [u16; 6]) {
+        let pos = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 4.0, y: 0.0 },
+            Point { x: 4.0, y: 4.0 },
+            Point { x: 0.0, y: 4.0 },
+        ];
+        let uv = [
+            Point { x: 0.0, y: 1.0 },
+            Point { x: 1.0, y: 1.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 0.0, y: 0.0 },
+        ];
+        (pos, uv, [0, 1, 2, 0, 2, 3])
+    }
+
+    #[test]
+    fn gpu_matches_cpu_across_all_18_blend_modes() {
+        let Some((device, queue)) = gpu_context() else {
+            return;
+        };
+        let (pos, uv, idx) = quad_geo();
+        let textures = [
+            solid_atlas(200, 140, 80, 200),
+            solid_atlas(90, 180, 230, 170),
+        ];
+        let mut renderer = Renderer::new(&textures, &device, &queue, 4, 4).unwrap();
+
+        for mode in ColorBlendMode::ALL {
+            let scene = Scene {
+                meshes: vec![
+                    Mesh {
+                        order: 0,
+                        flags: 0,
+                        visible: true,
+                        texture: 0,
+                        opacity: 1.0,
+                        positions: &pos,
+                        uvs: &uv,
+                        indices: &idx,
+                        masks: &[],
+                        multiply: [1.0; 4],
+                        screen: [0.0; 4],
+                        blend: ColorBlendMode::Normal,
+                        parent_part: None,
+                    },
+                    Mesh {
+                        order: 1,
+                        flags: 0,
+                        visible: true,
+                        texture: 1,
+                        opacity: 0.75,
+                        positions: &pos,
+                        uvs: &uv,
+                        indices: &idx,
+                        masks: &[],
+                        multiply: [0.9, 0.8, 1.0, 1.0],
+                        screen: [0.1, 0.05, 0.2, 0.0],
+                        blend: mode,
+                        parent_part: None,
+                    },
+                ],
+                offscreens: Vec::new(),
+                part_parents: Vec::new(),
+                part_offscreens: Vec::new(),
+            };
+            let positions: Vec<Vec<Point>> =
+                scene.meshes.iter().map(|m| m.positions.to_vec()).collect();
+            let cpu = render_scene(&scene, &positions, &textures, 4, 4).unwrap();
+            let submission = renderer
+                .render_scene(&scene, |p| [p.x * 2.0 / 4.0 - 1.0, 1.0 - p.y * 2.0 / 4.0])
+                .unwrap();
+            device.poll(PollType::wait_for(submission)).unwrap();
+            let gpu = readback_bgra(&device, &queue, renderer.texture());
+
+            for (i, (&c, &g)) in cpu.pixels.iter().zip(gpu.iter()).enumerate() {
+                assert!(
+                    c.abs_diff(g) <= 2,
+                    "mode {mode:?} byte {i}: cpu={c}, gpu={g}, cpu_px={:?}, gpu_px={:?}",
+                    &cpu.pixels[0..4],
+                    &gpu[0..4]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_matches_cpu_for_nested_offscreens_and_masks() {
+        let Some((device, queue)) = gpu_context() else {
+            return;
+        };
+        let (pos, uv, idx) = quad_geo();
+        let half_pos = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 2.0, y: 0.0 },
+            Point { x: 2.0, y: 4.0 },
+            Point { x: 0.0, y: 4.0 },
+        ];
+        let textures = [
+            solid_atlas(210, 120, 70, 255),
+            solid_atlas(240, 220, 200, 230),
+            solid_atlas(40, 190, 250, 200),
+            solid_atlas(255, 255, 255, 255),
+        ];
+        let mut renderer = Renderer::new(&textures, &device, &queue, 4, 4).unwrap();
+
+        let scene = Scene {
+            meshes: vec![
+                Mesh {
+                    order: 0,
+                    flags: 0,
+                    visible: true,
+                    texture: 0,
+                    opacity: 1.0,
+                    positions: &pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: Some(0),
+                },
+                Mesh {
+                    order: 1,
+                    flags: 0,
+                    visible: true,
+                    texture: 1,
+                    opacity: 0.8,
+                    positions: &pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: Some(1),
+                },
+                Mesh {
+                    order: 2,
+                    flags: 0,
+                    visible: true,
+                    texture: 2,
+                    opacity: 0.65,
+                    positions: &pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [0.9, 1.0, 0.85, 1.0],
+                    screen: [0.05, 0.0, 0.1, 0.0],
+                    blend: ColorBlendMode::AddGlow,
+                    parent_part: Some(2),
+                },
+                Mesh {
+                    order: 3,
+                    flags: 0,
+                    visible: false,
+                    texture: 3,
+                    opacity: 1.0,
+                    positions: &half_pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: Some(0),
+                },
+            ],
+            offscreens: vec![
+                Offscreen {
+                    blend: ColorBlendMode::Overlay,
+                    opacity: 0.7,
+                    owner_part: 1,
+                    multiply: [0.85, 0.9, 1.0, 1.0],
+                    screen: [0.05, 0.02, 0.0, 0.0],
+                    masks: &[3],
+                    flags: INVERTED_MASK_FLAG,
+                },
+                Offscreen {
+                    blend: ColorBlendMode::Color,
+                    opacity: 0.9,
+                    owner_part: 2,
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    masks: &[3],
+                    flags: 0,
+                },
+            ],
+            part_parents: vec![None, Some(0), Some(1)],
+            part_offscreens: vec![None, Some(0), Some(1)],
+        };
+
+        let positions: Vec<Vec<Point>> =
+            scene.meshes.iter().map(|m| m.positions.to_vec()).collect();
+        let cpu = render_scene(&scene, &positions, &textures, 4, 4).unwrap();
+        let submission = renderer
+            .render_scene(&scene, |p| [p.x * 2.0 / 4.0 - 1.0, 1.0 - p.y * 2.0 / 4.0])
+            .unwrap();
+        device.poll(PollType::wait_for(submission)).unwrap();
+        let gpu = readback_bgra(&device, &queue, renderer.texture());
+
+        for (i, (&c, &g)) in cpu.pixels.iter().zip(gpu.iter()).enumerate() {
+            assert!(
+                c.abs_diff(g) <= 2,
+                "nested offscreen byte {i}: cpu={c}, gpu={g}"
+            );
+        }
+    }
 }

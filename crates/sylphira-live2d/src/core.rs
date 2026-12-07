@@ -5,22 +5,31 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::slice;
 
+use crate::scene::{ColorBlendMode, Mesh, Offscreen, Point, Scene};
 use crate::{
     Error, Result,
     animation::{ModelPose, ParameterPose},
 };
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Point {
-    pub x: f32,
-    pub y: f32,
-}
-
 type ModelPtr = *mut c_void;
 type Getter<T> = unsafe extern "C" fn(ModelPtr) -> *const T;
 type Count = unsafe extern "C" fn(ModelPtr) -> i32;
 type ValueArray = unsafe extern "C" fn(ModelPtr) -> *mut f32;
+
+struct OffscreenCore {
+    count: Count,
+    blend_modes: Getter<i32>,
+    opacities: Getter<f32>,
+    owners: Getter<i32>,
+    multiply: Getter<[f32; 4]>,
+    screen: Getter<[f32; 4]>,
+    mask_counts: Getter<i32>,
+    masks: Getter<*const i32>,
+    constant_flags: Getter<u8>,
+    part_parents: Getter<i32>,
+    part_offscreens: Getter<i32>,
+    drawable_parents: Getter<i32>,
+}
 
 struct Core {
     update: unsafe extern "C" fn(ModelPtr),
@@ -42,6 +51,8 @@ struct Core {
     screen: Getter<[f32; 4]>,
     parameter_values: ValueArray,
     part_opacities: ValueArray,
+    drawable_blend_modes: Option<Getter<i32>>,
+    offscreen: Option<OffscreenCore>,
     _library: libloading::Library,
 }
 
@@ -75,6 +86,7 @@ pub(crate) struct Model {
     core: Core,
     parameters: HashMap<String, Parameter>,
     parts: HashMap<String, Parameter>,
+    part_count: usize,
 }
 
 struct Parameter {
@@ -88,20 +100,6 @@ pub(crate) struct Canvas {
     pub size: Point,
     pub origin: Point,
     pub pixels_per_unit: f32,
-}
-
-pub(crate) struct Mesh<'a> {
-    pub order: i32,
-    pub flags: u8,
-    pub visible: bool,
-    pub texture: usize,
-    pub opacity: f32,
-    pub positions: &'a [Point],
-    pub uvs: &'a [Point],
-    pub indices: &'a [u16],
-    pub masks: &'a [i32],
-    pub multiply: [f32; 4],
-    pub screen: [f32; 4],
 }
 
 impl Model {
@@ -131,6 +129,14 @@ impl Model {
                     *library.get(concat!($name, "\0").as_bytes())?
                 };
             }
+            macro_rules! opt_symbol {
+                ($name:literal) => {
+                    library
+                        .get(concat!($name, "\0").as_bytes())
+                        .ok()
+                        .map(|symbol| *symbol)
+                };
+            }
             let version: unsafe extern "C" fn() -> u32 = symbol!("csmGetVersion");
             if version() < 0x0402_0003 {
                 return Err(Error::Invalid("Cubism Core 4.2.03 or newer is required"));
@@ -153,7 +159,7 @@ impl Model {
             let size =
                 u32::try_from(bytes.len()).map_err(|_| Error::Invalid("MOC3 is too large"))?;
             let format = moc_version(moc, size);
-            if format == 0 || format > latest() || format > 5 {
+            if format == 0 || format > latest() || format > 6 {
                 return Err(Error::UnsupportedMoc(format));
             }
             if check(moc, size) != 1 {
@@ -169,24 +175,55 @@ impl Model {
             let ptr = NonNull::new(init(moc.as_ptr(), model_buffer.ptr.as_ptr().cast(), size))
                 .ok_or(Error::Invalid("Cubism could not initialize the model"))?;
 
-            if format == 5 {
-                let offscreen: Count = symbol!("csmGetOffscreenCount");
-                let count: Count = symbol!("csmGetDrawableCount");
-                let blend_modes: Getter<i32> = symbol!("csmGetDrawableBlendModes");
-                let flags: Getter<u8> = symbol!("csmGetDrawableConstantFlags");
-                let count = count(ptr.as_ptr());
-                let modes = checked_slice(blend_modes(ptr.as_ptr()), count)?;
-                let legacy = checked_slice(flags(ptr.as_ptr()), count)?;
-                if offscreen(ptr.as_ptr()) != 0
-                    || modes
-                        .iter()
-                        .zip(legacy)
-                        .any(|(&mode, &flag)| mode != i32::from(flag & 3) || mode > 2)
-                {
-                    return Err(Error::Invalid(
-                        "model requires Cubism offscreen or extended blending",
-                    ));
-                }
+            let drawable_blend_modes: Option<Getter<i32>> = opt_symbol!("csmGetDrawableBlendModes");
+            let offscreen = match (
+                opt_symbol!("csmGetOffscreenCount"),
+                opt_symbol!("csmGetOffscreenBlendModes"),
+                opt_symbol!("csmGetOffscreenOpacities"),
+                opt_symbol!("csmGetOffscreenOwnerIndices"),
+                opt_symbol!("csmGetOffscreenMultiplyColors"),
+                opt_symbol!("csmGetOffscreenScreenColors"),
+                opt_symbol!("csmGetOffscreenMaskCounts"),
+                opt_symbol!("csmGetOffscreenMasks"),
+                opt_symbol!("csmGetOffscreenConstantFlags"),
+                opt_symbol!("csmGetPartParentPartIndices"),
+                opt_symbol!("csmGetPartOffscreenIndices"),
+                opt_symbol!("csmGetDrawableParentPartIndices"),
+            ) {
+                (
+                    Some(count),
+                    Some(blend_modes),
+                    Some(opacities),
+                    Some(owners),
+                    Some(multiply),
+                    Some(screen),
+                    Some(mask_counts),
+                    Some(masks),
+                    Some(constant_flags),
+                    Some(part_parents),
+                    Some(part_offscreens),
+                    Some(drawable_parents),
+                ) => Some(OffscreenCore {
+                    count,
+                    blend_modes,
+                    opacities,
+                    owners,
+                    multiply,
+                    screen,
+                    mask_counts,
+                    masks,
+                    constant_flags,
+                    part_parents,
+                    part_offscreens,
+                    drawable_parents,
+                }),
+                _ => None,
+            };
+
+            if format >= 6 && (drawable_blend_modes.is_none() || offscreen.is_none()) {
+                return Err(Error::Invalid(
+                    "Cubism Core 5.3 or newer is required for Cubism 5.3+ models",
+                ));
             }
 
             let render_orders = *library
@@ -229,9 +266,9 @@ impl Model {
             let part_count: Count = symbol!("csmGetPartCount");
             let part_ids: Getter<*const c_char> = symbol!("csmGetPartIds");
             let part_opacities: ValueArray = symbol!("csmGetPartOpacities");
-            let count = part_count(model);
-            let ids = checked_slice(part_ids(model), count)?;
-            let opacities = checked_slice(part_opacities(model), count)?;
+            let raw_part_count = part_count(model);
+            let ids = checked_slice(part_ids(model), raw_part_count)?;
+            let opacities = checked_slice(part_opacities(model), raw_part_count)?;
             let mut parts = HashMap::with_capacity(ids.len());
             for (index, &id) in ids.iter().enumerate() {
                 if id.is_null() || !opacities[index].is_finite() {
@@ -271,6 +308,8 @@ impl Model {
                 screen: symbol!("csmGetDrawableScreenColors"),
                 parameter_values: symbol!("csmGetParameterValues"),
                 part_opacities,
+                drawable_blend_modes,
+                offscreen,
                 _library: library,
             };
             (core.update)(ptr.as_ptr());
@@ -281,6 +320,7 @@ impl Model {
                 core,
                 parameters,
                 parts,
+                part_count: ids.len(),
             })
         }
     }
@@ -311,7 +351,7 @@ impl Model {
         Ok(canvas)
     }
 
-    pub fn meshes(&self) -> Result<Vec<Mesh<'_>>> {
+    pub fn scene(&self) -> Result<Scene<'_>> {
         let model = self.ptr.as_ptr();
         let core = &self.core;
         // SAFETY: arrays returned by Core are tied to the live model. Borrowing
@@ -336,24 +376,121 @@ impl Model {
             let masks = checked_slice((core.masks)(model), count)?;
             let multiply = checked_slice((core.multiply)(model), count)?;
             let screen = checked_slice((core.screen)(model), count)?;
-            (0..count as usize)
-                .map(|i| {
-                    Ok(Mesh {
-                        order: orders[i],
-                        flags: flags[i],
-                        visible: dynamic[i] & 1 != 0,
-                        texture: usize::try_from(textures[i])
-                            .map_err(|_| Error::Invalid("negative texture index"))?,
-                        opacity: opacities[i],
-                        positions: checked_slice(positions[i], vertex_counts[i])?,
-                        uvs: checked_slice(uvs[i], vertex_counts[i])?,
-                        indices: checked_slice(indices[i], index_counts[i])?,
-                        masks: checked_slice(masks[i], mask_counts[i])?,
-                        multiply: multiply[i],
-                        screen: screen[i],
-                    })
-                })
-                .collect()
+            let blend_modes = match core.drawable_blend_modes {
+                Some(getter) => Some(checked_slice(getter(model), count)?),
+                None => None,
+            };
+
+            let offscreen_count = match &core.offscreen {
+                Some(api) => {
+                    let value = (api.count)(model);
+                    if !(0..=8192).contains(&value) {
+                        return Err(Error::Invalid("invalid offscreen count"));
+                    }
+                    value
+                }
+                None => 0,
+            };
+
+            let (drawable_parents, part_parents, part_offscreens, offscreens) = if offscreen_count
+                > 0
+            {
+                let api = core
+                    .offscreen
+                    .as_ref()
+                    .ok_or(Error::Invalid("missing Cubism offscreen API"))?;
+                let part_count_i32 = i32::try_from(self.part_count)
+                    .map_err(|_| Error::Invalid("Cubism part limit exceeded"))?;
+                let drawable_parents = checked_slice((api.drawable_parents)(model), count)?;
+                let raw_part_parents = checked_slice((api.part_parents)(model), part_count_i32)?;
+                let raw_part_offscreens =
+                    checked_slice((api.part_offscreens)(model), part_count_i32)?;
+                let off_blends = checked_slice((api.blend_modes)(model), offscreen_count)?;
+                let off_opacities = checked_slice((api.opacities)(model), offscreen_count)?;
+                let off_owners = checked_slice((api.owners)(model), offscreen_count)?;
+                let off_multiply = checked_slice((api.multiply)(model), offscreen_count)?;
+                let off_screen = checked_slice((api.screen)(model), offscreen_count)?;
+                let off_mask_counts = checked_slice((api.mask_counts)(model), offscreen_count)?;
+                let off_masks = checked_slice((api.masks)(model), offscreen_count)?;
+                let off_flags = checked_slice((api.constant_flags)(model), offscreen_count)?;
+
+                let part_parents = raw_part_parents
+                    .iter()
+                    .map(|&index| optional_index(index, self.part_count, "part parent"))
+                    .collect::<Result<Vec<_>>>()?;
+                let part_offscreens = raw_part_offscreens
+                    .iter()
+                    .map(|&index| optional_index(index, offscreen_count as usize, "part offscreen"))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut offscreens = Vec::with_capacity(offscreen_count as usize);
+                for i in 0..offscreen_count as usize {
+                    let owner_part = usize::try_from(off_owners[i])
+                        .ok()
+                        .filter(|&owner| owner < self.part_count)
+                        .ok_or(Error::Invalid("invalid Cubism offscreen owner index"))?;
+                    let mask_slice = checked_slice(off_masks[i], off_mask_counts[i])?;
+                    if mask_slice
+                        .iter()
+                        .any(|&mask_index| mask_index < 0 || mask_index >= count)
+                    {
+                        return Err(Error::Invalid("invalid Cubism offscreen mask index"));
+                    }
+                    offscreens.push(Offscreen {
+                        blend: ColorBlendMode::try_from(off_blends[i])?,
+                        opacity: off_opacities[i],
+                        owner_part,
+                        multiply: off_multiply[i],
+                        screen: off_screen[i],
+                        masks: mask_slice,
+                        flags: off_flags[i],
+                    });
+                }
+                (
+                    Some(drawable_parents),
+                    part_parents,
+                    part_offscreens,
+                    offscreens,
+                )
+            } else {
+                (None, Vec::new(), Vec::new(), Vec::new())
+            };
+
+            let mut meshes = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let blend = match blend_modes {
+                    Some(modes) => ColorBlendMode::try_from(modes[i])?,
+                    None => ColorBlendMode::try_from(i32::from(flags[i] & 3))?,
+                };
+                let parent_part = match drawable_parents {
+                    Some(parents) => {
+                        optional_index(parents[i], self.part_count, "drawable parent part")?
+                    }
+                    None => None,
+                };
+                meshes.push(Mesh {
+                    order: orders[i],
+                    flags: flags[i],
+                    visible: dynamic[i] & 1 != 0,
+                    texture: usize::try_from(textures[i])
+                        .map_err(|_| Error::Invalid("negative texture index"))?,
+                    opacity: opacities[i],
+                    positions: checked_slice(positions[i], vertex_counts[i])?,
+                    uvs: checked_slice(uvs[i], vertex_counts[i])?,
+                    indices: checked_slice(indices[i], index_counts[i])?,
+                    masks: checked_slice(masks[i], mask_counts[i])?,
+                    multiply: multiply[i],
+                    screen: screen[i],
+                    blend,
+                    parent_part,
+                });
+            }
+
+            Ok(Scene {
+                meshes,
+                offscreens,
+                part_parents,
+                part_offscreens,
+            })
         }
     }
 
@@ -440,6 +577,17 @@ impl Model {
             Ok(changed)
         }
     }
+}
+
+fn optional_index(index: i32, limit: usize, _label: &str) -> Result<Option<usize>> {
+    if index == -1 {
+        return Ok(None);
+    }
+    usize::try_from(index)
+        .ok()
+        .filter(|&value| value < limit)
+        .map(Some)
+        .ok_or(Error::Invalid("invalid Cubism hierarchy index"))
 }
 
 fn stage_values<'a>(
