@@ -6,6 +6,7 @@ pub mod gpu;
 pub mod physics;
 pub mod pose;
 mod raster;
+mod scene;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -103,8 +104,8 @@ pub struct Live2dModel {
 }
 
 impl Live2dModel {
-    /// Opens a model3.json with classic drawable blending. Cubism 5 models
-    /// that use offscreen composition or extended blending are rejected.
+    /// Opens a model3.json (Cubism 3 through 5.3+, including extended
+    /// blending and offscreen composition when supported by the supplied Core).
     ///
     /// # Safety
     /// Use a trusted Cubism Core binary and trusted model assets. Core executes

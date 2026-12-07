@@ -24,5 +24,6 @@
   Expandable Application request).
 - `sylphira-live2d`: direct Cubism Core preview crate with CPU reference
   rasterizer, `wgpu` transparent GPU renderer (`gpu` feature), `winit` desktop
-  viewer (`viewer` feature), pose groups, authored motions/expressions, and
-  fixed-step physics.
+  viewer (`viewer` feature), Cubism 5.3+ extended color blending (all 18
+  `csmColorBlendType_*` modes) and nested offscreen composition, pose groups,
+  authored motions/expressions, and fixed-step physics.
