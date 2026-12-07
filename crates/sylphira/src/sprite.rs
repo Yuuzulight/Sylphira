@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Seek};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::animated::{MAX_DECODED_BYTES, MAX_FRAMES};
 use crate::{Avatar, AvatarState, Capabilities, Frame, LipSync};
 
 /// Largest width or height accepted, so a hostile file can't make us
@@ -25,6 +26,14 @@ const CLOSE_AT: f32 = 0.15;
 pub enum LoadError {
     Io(PathBuf, io::Error),
     Png(PathBuf, png::DecodingError),
+    Gif(PathBuf, gif::DecodingError),
+    WebP(PathBuf, image_webp::DecodingError),
+    /// Not a PNG, GIF or WebP, judging by the first bytes.
+    UnknownFormat(PathBuf),
+    /// A valid picture with no animation frames in it.
+    NoFrames(PathBuf),
+    /// More frames or decoded bytes than [`crate::AnimatedAvatar`] accepts.
+    AnimationTooBig(PathBuf),
     TooLarge {
         path: PathBuf,
         width: u32,
@@ -39,6 +48,16 @@ impl fmt::Display for LoadError {
         match self {
             Self::Io(p, e) => write!(f, "{}: {e}", p.display()),
             Self::Png(p, e) => write!(f, "{}: not a valid PNG: {e}", p.display()),
+            Self::Gif(p, e) => write!(f, "{}: not a valid GIF: {e}", p.display()),
+            Self::WebP(p, e) => write!(f, "{}: not a valid WebP: {e}", p.display()),
+            Self::UnknownFormat(p) => write!(f, "{}: not a PNG, GIF or WebP", p.display()),
+            Self::NoFrames(p) => write!(f, "{}: no animation frames", p.display()),
+            Self::AnimationTooBig(p) => write!(
+                f,
+                "{}: more than {MAX_FRAMES} frames or {} MiB decoded",
+                p.display(),
+                MAX_DECODED_BYTES >> 20
+            ),
             Self::TooLarge {
                 path,
                 width,
@@ -61,9 +80,60 @@ impl std::error::Error for LoadError {
         match self {
             Self::Io(_, e) => Some(e),
             Self::Png(_, e) => Some(e),
+            Self::Gif(_, e) => Some(e),
+            Self::WebP(_, e) => Some(e),
             _ => None,
         }
     }
+}
+
+/// `color * alpha / 255`, rounded.
+pub(crate) fn premultiply(color: u8, alpha: u8) -> u8 {
+    ((u16::from(color) * u16::from(alpha) + 127) / 255) as u8
+}
+
+/// A straight-alpha RGBA pixel as premultiplied BGRA.
+pub(crate) fn premultiplied_bgra(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    [premultiply(b, a), premultiply(g, a), premultiply(r, a), a]
+}
+
+/// Calls `f(r, g, b, a)` for every pixel of 8-bit PNG output (as produced
+/// with `normalize_to_color8`). Also used for other decoders' raw RGB(A).
+pub(crate) fn for_each_rgba(
+    src: &[u8],
+    color_type: png::ColorType,
+    mut f: impl FnMut(u8, u8, u8, u8),
+) {
+    match color_type {
+        png::ColorType::Rgba => src
+            .as_chunks()
+            .0
+            .iter()
+            .for_each(|&[r, g, b, a]| f(r, g, b, a)),
+        png::ColorType::Rgb => src
+            .as_chunks()
+            .0
+            .iter()
+            .for_each(|&[r, g, b]| f(r, g, b, 255)),
+        png::ColorType::GrayscaleAlpha => {
+            src.as_chunks().0.iter().for_each(|&[v, a]| f(v, v, v, a))
+        }
+        // Indexed never reaches here: normalize_to_color8 expands palettes.
+        png::ColorType::Grayscale | png::ColorType::Indexed => {
+            src.iter().for_each(|&v| f(v, v, v, 255))
+        }
+    }
+}
+
+pub(crate) fn check_size(path: &Path, width: u32, height: u32) -> Result<(), LoadError> {
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(LoadError::TooLarge {
+            path: path.into(),
+            width,
+            height,
+        });
+    }
+    Ok(())
 }
 
 /// Decodes any PNG into a premultiplied BGRA [`Frame`].
@@ -95,43 +165,15 @@ pub fn decode_png(source: impl BufRead + Seek, path: &Path) -> Result<Frame, Loa
         ))));
     }
     let (width, height) = (reader.info().width, reader.info().height);
-    if width > MAX_SIDE || height > MAX_SIDE {
-        return Err(LoadError::TooLarge {
-            path: path.into(),
-            width,
-            height,
-        });
-    }
+    check_size(path, width, height)?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf).map_err(png_err)?;
     let src = &buf[..info.buffer_size()];
 
     let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-    let mut push = |r: u8, g: u8, b: u8, a: u8| {
-        let pm = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-        pixels.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
-    };
-    match info.color_type {
-        png::ColorType::Rgba => src
-            .as_chunks()
-            .0
-            .iter()
-            .for_each(|&[r, g, b, a]| push(r, g, b, a)),
-        png::ColorType::Rgb => src
-            .as_chunks()
-            .0
-            .iter()
-            .for_each(|&[r, g, b]| push(r, g, b, 255)),
-        png::ColorType::GrayscaleAlpha => src
-            .as_chunks()
-            .0
-            .iter()
-            .for_each(|&[v, a]| push(v, v, v, a)),
-        // Indexed never reaches here: normalize_to_color8 expands palettes.
-        png::ColorType::Grayscale | png::ColorType::Indexed => {
-            src.iter().for_each(|&v| push(v, v, v, 255))
-        }
-    }
+    for_each_rgba(src, info.color_type, |r, g, b, a| {
+        pixels.extend_from_slice(&premultiplied_bgra(r, g, b, a));
+    });
     Ok(Frame {
         width,
         height,
@@ -385,19 +427,25 @@ impl Avatar for SpriteAvatar {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
     /// A fresh, empty folder for one test.
-    fn scratch(name: &str) -> PathBuf {
+    pub(crate) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sylphira-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn write_png(path: &Path, width: u32, height: u32, color: png::ColorType, px: &[u8]) {
+    pub(crate) fn write_png(
+        path: &Path,
+        width: u32,
+        height: u32,
+        color: png::ColorType,
+        px: &[u8],
+    ) {
         let mut enc = png::Encoder::new(File::create(path).unwrap(), width, height);
         enc.set_color(color);
         enc.set_depth(png::BitDepth::Eight);
@@ -582,6 +630,8 @@ mod tests {
         tagged(&dir, "idle", 1);
         let mut a = SpriteAvatar::open(&dir).unwrap();
         assert_eq!(a.capabilities(), Capabilities::default());
+        assert_eq!(a.next_frame_due(), None);
+        assert!(!a.advance(std::time::Duration::from_secs(1)));
         assert!(!a.set_lip_sync(LipSync::new(1.0, 0.0)));
         assert!(!a.set_state(AvatarState::Angry));
         assert_eq!(a.pixel_bytes(), 32, "one picture, one frame");

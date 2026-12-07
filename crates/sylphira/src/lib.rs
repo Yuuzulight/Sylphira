@@ -6,10 +6,16 @@
 //!
 //! Avatars are event-driven: setters return `true` only when the picture
 //! changed, so a host that redraws on `true` does no work while nothing moves.
+//! Avatars that move by themselves say when they next need a frame instead of
+//! ticking.
 
+use std::time::Duration;
+
+mod animated;
 mod sprite;
 mod state;
 
+pub use animated::AnimatedAvatar;
 #[doc(hidden)]
 pub use sprite::decode_png;
 pub use sprite::{LoadError, MAX_SIDE, SpriteAvatar, StaticAvatar};
@@ -36,6 +42,15 @@ pub struct Capabilities {
 }
 
 /// An avatar of any format.
+///
+/// A host that wants moving avatars to move runs this loop, with no timer of
+/// its own:
+///
+/// 1. Draw [`frame`](Avatar::frame).
+/// 2. Sleep for [`next_frame_due`](Avatar::next_frame_due), or until input
+///    arrives; with `None` there is nothing to wait for, so sleep until input.
+/// 3. Call [`advance`](Avatar::advance) with the time actually slept, and
+///    return to step 1 only if it returned `true`.
 pub trait Avatar {
     fn capabilities(&self) -> Capabilities;
 
@@ -47,4 +62,16 @@ pub trait Avatar {
 
     /// The current picture. Borrowed, never copied.
     fn frame(&self) -> &Frame;
+
+    /// How long until [`advance`](Avatar::advance) will change the picture,
+    /// or `None` when time alone never changes it (the default).
+    fn next_frame_due(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Moves the avatar's own clock on by `elapsed`. Returns true when the
+    /// frame changed and the host should redraw. Does nothing by default.
+    fn advance(&mut self, _elapsed: Duration) -> bool {
+        false
+    }
 }

@@ -7,6 +7,8 @@
 - `Arbiter::next_deadline()` gives the time a held state or the Done beat next
   expires, so hosts can schedule one `resolve` call instead of polling.
 - `Avatar` trait with capability flags and redraw-on-change setters.
+- `AnimatedAvatar` (GIF, APNG, animated WebP) and the `Avatar` animation clock,
+  `next_frame_due` and `advance`.
 - `StaticAvatar` and `SpriteAvatar` (PNGTuber-style folders), CPU only.
 - `SpriteAvatar` keeps only the visible box of each picture: 60.0 to 34.8 MiB
   of pixels for ten pictures that are 48% visible, at about 0.18 ms per
