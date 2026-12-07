@@ -8,3 +8,4 @@
 - `StaticAvatar` and `SpriteAvatar` (PNGTuber-style folders), CPU only.
 - Benchmark (`cargo bench`), docs, ADRs 0001–0005, CI config.
 - Licensed under MIT OR Apache-2.0.
+- CI runs `cargo deny check` (licence allow-list and advisories).

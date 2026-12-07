@@ -13,6 +13,7 @@ no extra terms.
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```
 
 If it touches anything in the hot path (setters, `frame()`, loading), run
