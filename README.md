@@ -18,6 +18,8 @@ Any app that wants an avatar should be able to use it.
 - **Static avatars:** one picture, no input, no redraws.
 - **PNGTuber-style avatars:** a folder of PNGs that swap with the mouth and the
   avatar's state (`idle.png`, `talking.png`, `sad.png`, `sad-talking.png`, ...).
+- **Animated avatars:** one GIF, APNG or animated WebP. The avatar reports when
+  its next frame is due, so the host sleeps until then instead of ticking.
 - **The state arbiter:** picks one state when several are true at once
   (talking beats working beats thinking, with minimum hold times so it doesn't
   flicker). Same rules as Mana's desktop app.

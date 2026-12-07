@@ -34,6 +34,13 @@ The Windows preview has classic GPU drawing, parameter and part motions,
 expressions, pose groups, fixed-step physics, and local presentation.
 The full release checklist above remains open.
 
+- Bring-your-own Cubism Core loader (never vendored).
+- Bring over Mana's own logic (blinks, visemes, mip-mapped textures). Physics,
+  motions and expressions come from Live2D's public file specs, not from the
+  Cubism Framework or Mana's port of it: the framework's licence forbids
+  porting it (see [live2d-design.md](live2d-design.md)).
+- Apply to Live2D for the Expandable Application licence before any release.
+
 Build in this order:
 
 1. Add mipmapped GPU rendering with transparent output and qualify masks,
