@@ -1,5 +1,6 @@
 //! Local Live2D rendering with a caller-supplied Cubism Core.
 pub mod animation;
+pub mod audio;
 mod core;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -8,11 +9,17 @@ pub mod playback;
 pub mod pose;
 mod raster;
 mod scene;
+pub mod tracking;
 
+pub use audio::{AudioLipSyncAnalyzer, AudioLipSyncConfig};
 pub use playback::{
     BreathController, ExpressionPlayer, EyeBlinkController, IdleOrder, LipSyncController,
     Live2dAvatar, Live2dPlayer, LookAtController, MotionEvent, MotionPlayer, MotionPriority,
     TrackingInputs,
+};
+pub use tracking::{
+    ChannelConfig, TrackingConfig, TrackingController, TrackingError, TrackingFrame,
+    parse_ifacialmocap_packet, parse_json_packet, parse_vmc_packet,
 };
 
 use std::collections::BTreeMap;

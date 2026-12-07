@@ -1462,6 +1462,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sylphira-host"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "sylphira",
+ "sylphira-live2d",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "sylphira-live2d"
 version = "0.0.0"
 dependencies = [
