@@ -13,6 +13,7 @@ no extra terms.
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```
 
 If you change `crates/sylphira-ffi`, regenerate its C header and commit it

@@ -29,6 +29,12 @@ jobs:
       - run: cbindgen --config crates/sylphira-ffi/cbindgen.toml --crate sylphira-ffi --output crates/sylphira-ffi/include/sylphira.h
       - run: git diff --exit-code crates/sylphira-ffi/include/sylphira.h
 
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
   msrv:
     runs-on: ubuntu-latest
     steps:
