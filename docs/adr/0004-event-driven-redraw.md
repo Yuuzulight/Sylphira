@@ -18,5 +18,5 @@ next need a frame (`next_frame_due`) and are told how much time passed
 
 - A still avatar costs no CPU at all.
 - The `Arbiter`'s hold times still need a call to `resolve` after they expire.
-  The host either polls slowly or schedules one call at the deadline; exposing
-  that deadline is a small follow-up.
+  `Arbiter::next_deadline()` returns that deadline, so the host schedules one
+  call instead of polling.

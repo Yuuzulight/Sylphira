@@ -129,6 +129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sylphira-ffi"
+version = "0.0.0"
+dependencies = [
+ "png",
+ "sylphira",
+]
+
+[[package]]
 name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

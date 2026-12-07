@@ -9,9 +9,9 @@ The same way Mana pins Folio and Arcana: by commit, never by branch.
 - **Desktop app (Tauri, Rust):** a git dependency with a `rev`:
   `sylphira = { git = "https://github.com/Yuuzulight/Sylphira", rev = "<sha>" }`.
   Needs the repo to exist on GitHub first, or a path dependency for local work.
-- **Native launcher (C#):** needs a small C ABI (`cdylib`) over the `Avatar`
-  trait. Not built yet; only worth it if the native launcher stays the main
-  avatar host.
+- **Native launcher (C#):** uses the `sylphira-ffi` crate (`cdylib`, header in
+  `crates/sylphira-ffi/include/sylphira.h`). Only worth it if the native
+  launcher stays the main avatar host.
 
 ## Signals
 
@@ -20,7 +20,7 @@ The same way Mana pins Folio and Arcana: by commit, never by branch.
 | `companion-state` payload (12 state names) | `AvatarState::from_name`, then `Arbiter::set` / `set_speech` |
 | `lip-sync { open, form }` | `LipSync::new(open, form)` → `Avatar::set_lip_sync` |
 | Done pulse at end of turn | `Arbiter::pulse_done(now)` |
-| Polling `Resolve` every 100 ms | Still needed for hold expiry: call `resolve(now)` on a slow timer, or schedule one call at the next hold deadline |
+| Polling `Resolve` every 100 ms | Replace with one wake-up: call `resolve(now)` at `Arbiter::next_deadline()` (`None` means nothing is pending) |
 
 ## Frames
 

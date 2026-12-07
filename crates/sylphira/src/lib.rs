@@ -16,7 +16,9 @@ mod sprite;
 mod state;
 
 pub use animated::AnimatedAvatar;
-pub use sprite::{LoadError, SpriteAvatar, StaticAvatar};
+#[doc(hidden)]
+pub use sprite::decode_png;
+pub use sprite::{LoadError, MAX_SIDE, SpriteAvatar, StaticAvatar};
 pub use state::{Arbiter, AvatarState, LipSync};
 
 /// One finished picture: premultiplied BGRA, 8 bits per channel, rows top to
