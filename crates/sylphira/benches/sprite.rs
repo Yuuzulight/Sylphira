@@ -1,7 +1,8 @@
 //! `cargo bench`: real timings for the sprite path, printed as plain text.
 //!
-//! The pictures are generated here (gradient + soft alpha, like a cut-out
-//! character) so the numbers never depend on avatar files we can't ship.
+//! The pictures are generated here so the numbers never depend on avatar
+//! files we can't ship: a gradient with soft alpha, like a cut-out character,
+//! filling the middle 60% x 80% of the frame with transparency all around.
 //! Each figure is the median of several runs.
 
 use std::fs::{self, File};
@@ -17,7 +18,9 @@ fn write_png(path: &Path, width: u32, height: u32, seed: u8) {
     let mut data = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            let a = if (x + y) % 7 == 0 {
+            let in_character = (width / 5..width * 4 / 5).contains(&x)
+                && (height / 10..height * 9 / 10).contains(&y);
+            let a = if !in_character || (x + y) % 7 == 0 {
                 0
             } else {
                 (255 * y / height) as u8
@@ -109,6 +112,15 @@ fn per_call(total: Duration, calls: u32) -> String {
     format!("{:.1} ns/call", total.as_nanos() as f64 / f64::from(calls))
 }
 
+fn bench_calls(label: &str, calls: u32, mut call: impl FnMut(u32)) {
+    let t = median(|| {
+        let start = Instant::now();
+        (0..calls).for_each(&mut call);
+        start.elapsed()
+    });
+    println!("{label:<35}{}", per_call(t, calls));
+}
+
 fn main() {
     let (width, height) = (1024, 1536);
     let dir = std::env::temp_dir().join(format!("sylphira-bench-{}", std::process::id()));
@@ -156,27 +168,23 @@ fn main() {
         avatar.pixel_bytes()
     );
 
+    // A swap may copy a whole picture, so swaps are timed over fewer calls.
+    const SWAPS: u32 = 2_000;
     const CALLS: u32 = 1_000_000;
-    let levels = [0.0, 0.5, 0.2, 0.9, 0.1];
-    let t = median(|| {
-        let start = Instant::now();
-        for i in 0..CALLS {
-            let lip = LipSync::new(levels[i as usize % levels.len()], 0.0);
-            black_box(avatar.set_lip_sync(black_box(lip)));
-        }
-        start.elapsed()
-    });
-    println!("set_lip_sync:                      {}", per_call(t, CALLS));
-
+    let mouth = [LipSync::new(0.9, 0.0), LipSync::new(0.0, 0.0)];
     let states = [AvatarState::Sad, AvatarState::Working, AvatarState::Idle];
-    let t = median(|| {
-        let start = Instant::now();
-        for i in 0..CALLS {
-            black_box(avatar.set_state(black_box(states[i as usize % states.len()])));
-        }
-        start.elapsed()
+    bench_calls("set_lip_sync, picture swaps:", SWAPS, |i| {
+        black_box(avatar.set_lip_sync(black_box(mouth[i as usize % mouth.len()])));
     });
-    println!("set_state:                         {}", per_call(t, CALLS));
+    bench_calls("set_lip_sync, same picture:", CALLS, |_| {
+        black_box(avatar.set_lip_sync(black_box(mouth[0])));
+    });
+    bench_calls("set_state, picture swaps:", SWAPS, |i| {
+        black_box(avatar.set_state(black_box(states[i as usize % states.len()])));
+    });
+    bench_calls("set_state, same picture:", CALLS, |_| {
+        black_box(avatar.set_state(black_box(AvatarState::Sad)));
+    });
 
     let mut arbiter = Arbiter::new();
     let t = median(|| {
