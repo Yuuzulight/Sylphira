@@ -16,6 +16,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use sylphira::Frame;
 
+const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
@@ -62,6 +64,10 @@ impl From<libloading::Error> for Error {
 struct Manifest {
     version: u32,
     file_references: References,
+    #[serde(default)]
+    groups: Vec<ModelGroup>,
+    #[serde(default)]
+    hit_areas: Vec<HitArea>,
 }
 
 #[derive(Deserialize)]
@@ -70,37 +76,355 @@ struct References {
     moc: String,
     textures: Vec<String>,
     #[serde(default)]
-    motions: BTreeMap<String, Vec<MotionReference>>,
+    motions: BTreeMap<String, Vec<MotionInfo>>,
     #[serde(default)]
     expressions: Vec<ExpressionReference>,
     pose: Option<String>,
     physics: Option<String>,
+    display_info: Option<String>,
+    user_data: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// Metadata for a motion entry declared in `.model3.json`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct MotionReference {
-    file: String,
-    fade_in_time: Option<f32>,
-    fade_out_time: Option<f32>,
+pub struct MotionInfo {
+    pub file: String,
+    pub fade_in_time: Option<f32>,
+    pub fade_out_time: Option<f32>,
 }
 
-#[derive(Deserialize)]
+/// A named parameter/part group declared in `.model3.json` (e.g. `EyeBlink`, `LipSync`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ModelGroup {
+    pub target: String,
+    pub name: String,
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// A hit-testable drawable region declared in `.model3.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HitArea {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ExpressionReference {
     name: String,
     file: String,
 }
 
+/// Display metadata from a `.cdi3.json` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub parameters: Vec<DisplayParameter>,
+    pub parameter_groups: Vec<DisplayParameterGroup>,
+    pub parts: Vec<DisplayPart>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DisplayParameter {
+    pub id: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DisplayParameterGroup {
+    pub id: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DisplayPart {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DisplayInfoFile {
+    version: Option<u32>,
+    #[serde(default)]
+    parameters: Vec<DisplayParameter>,
+    #[serde(default)]
+    parameter_groups: Vec<DisplayParameterGroup>,
+    #[serde(default)]
+    parts: Vec<DisplayPart>,
+}
+
+impl DisplayInfo {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::parse(&read_bounded(path, MAX_METADATA_BYTES)?)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let file: DisplayInfoFile = animation::parse_json(bytes)?;
+        if file.version.unwrap_or(3) != 3 {
+            return Err(Error::Invalid("expected a version 3 display info file"));
+        }
+        Ok(Self {
+            parameters: file.parameters,
+            parameter_groups: file.parameter_groups,
+            parts: file.parts,
+        })
+    }
+
+    pub fn parameter_name(&self, id: &str) -> Option<&str> {
+        self.parameters
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.as_str())
+    }
+
+    pub fn parameter_group_name(&self, id: &str) -> Option<&str> {
+        self.parameter_groups
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.as_str())
+    }
+
+    pub fn part_name(&self, id: &str) -> Option<&str> {
+        self.parts
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.as_str())
+    }
+}
+
+/// Node/drawable user data loaded from a `.userdata3.json` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelUserData {
+    pub entries: Vec<UserDataEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserDataEntry {
+    pub target: String,
+    pub id: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ModelUserDataFile {
+    version: Option<u32>,
+    #[serde(default)]
+    user_data: Vec<UserDataEntry>,
+}
+
+impl ModelUserData {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::parse(&read_bounded(path, MAX_METADATA_BYTES)?)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let file: ModelUserDataFile = animation::parse_json(bytes)?;
+        if file.version.unwrap_or(3) != 3 {
+            return Err(Error::Invalid("expected a version 3 user data file"));
+        }
+        Ok(Self {
+            entries: file.user_data,
+        })
+    }
+
+    pub fn get(&self, target: &str, id: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.target == target && entry.id == id)
+            .map(|entry| entry.value.as_str())
+    }
+
+    pub fn for_drawable(&self, id: &str) -> Option<&str> {
+        self.get("ArtMesh", id)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ModelMetadata {
+    folder: PathBuf,
+    motions: BTreeMap<String, Vec<MotionInfo>>,
+    expressions: Vec<ExpressionReference>,
+    pose: Option<String>,
+    physics: Option<String>,
+    display_info: Option<String>,
+    user_data: Option<String>,
+    groups: Vec<ModelGroup>,
+    hit_areas: Vec<HitArea>,
+}
+
+impl ModelMetadata {
+    fn motion(&self, group: &str, index: usize) -> Result<Option<animation::Motion>> {
+        let Some(motion) = self
+            .motions
+            .get(group)
+            .and_then(|motions| motions.get(index))
+        else {
+            return Ok(None);
+        };
+        let path = model_asset(&self.folder, &motion.file)?;
+        animation::Motion::open_with_fades(&path, motion.fade_in_time, motion.fade_out_time)
+            .map(Some)
+    }
+
+    fn idle_motion(&self) -> Result<Option<animation::Motion>> {
+        let Some(group) = self
+            .motions
+            .keys()
+            .find(|name| name.eq_ignore_ascii_case("idle"))
+        else {
+            return Ok(None);
+        };
+        self.motion(group, 0)
+    }
+
+    fn motion_groups(&self) -> Vec<&str> {
+        self.motions.keys().map(String::as_str).collect()
+    }
+
+    fn motion_count(&self, group: &str) -> usize {
+        self.motions.get(group).map_or(0, Vec::len)
+    }
+
+    fn motions_in_group(&self, group: &str) -> &[MotionInfo] {
+        self.motions.get(group).map_or(&[], Vec::as_slice)
+    }
+
+    fn expression(&self, name: &str) -> Result<Option<animation::Expression>> {
+        let Some(expression) = self
+            .expressions
+            .iter()
+            .find(|expression| expression.name == name)
+        else {
+            return Ok(None);
+        };
+        let path = model_asset(&self.folder, &expression.file)?;
+        animation::Expression::open(&path).map(Some)
+    }
+
+    fn expression_names(&self) -> Vec<&str> {
+        self.expressions
+            .iter()
+            .map(|expression| expression.name.as_str())
+            .collect()
+    }
+
+    fn physics(&self, core_model: &core::Model) -> Result<Option<physics::Physics>> {
+        self.physics
+            .as_deref()
+            .map(|path| {
+                physics::Physics::open(
+                    &model_asset(&self.folder, path)?,
+                    &core_model.parameter_ranges(),
+                )
+            })
+            .transpose()
+    }
+
+    fn pose_controller(&self) -> Result<Option<pose::PoseController>> {
+        self.pose
+            .as_deref()
+            .map(|path| pose::PoseController::open(&model_asset(&self.folder, path)?))
+            .transpose()
+    }
+
+    fn display_info(&self) -> Result<Option<DisplayInfo>> {
+        self.display_info
+            .as_deref()
+            .map(|path| DisplayInfo::open(&model_asset(&self.folder, path)?))
+            .transpose()
+    }
+
+    fn user_data(&self) -> Result<Option<ModelUserData>> {
+        self.user_data
+            .as_deref()
+            .map(|path| ModelUserData::open(&model_asset(&self.folder, path)?))
+            .transpose()
+    }
+
+    fn groups(&self) -> &[ModelGroup] {
+        &self.groups
+    }
+
+    fn parameter_group_ids(&self, name: &str) -> Vec<&str> {
+        self.groups
+            .iter()
+            .filter(|group| group.target == "Parameter" && group.name == name)
+            .flat_map(|group| group.ids.iter().map(String::as_str))
+            .collect()
+    }
+
+    fn hit_areas(&self) -> &[HitArea] {
+        &self.hit_areas
+    }
+
+    fn hit_test<'a>(
+        &'a self,
+        core_model: &core::Model,
+        canvas_x: f32,
+        canvas_y: f32,
+    ) -> Vec<&'a str> {
+        self.hit_areas
+            .iter()
+            .filter(|area| core_model.hit_test_drawable(&area.id, canvas_x, canvas_y))
+            .map(|area| area.name.as_str())
+            .collect()
+    }
+
+    fn hit_test_frame<'a>(
+        &'a self,
+        core_model: &core::Model,
+        frame_x: f32,
+        frame_y: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<&'a str>> {
+        let canvas = core_model.canvas()?;
+        let Some((canvas_x, canvas_y)) = frame_to_canvas(&canvas, frame_x, frame_y, width, height)
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(self.hit_test(core_model, canvas_x, canvas_y))
+    }
+}
+
+fn frame_to_canvas(
+    canvas: &core::Canvas,
+    frame_x: f32,
+    frame_y: f32,
+    width: u32,
+    height: u32,
+) -> Option<(f32, f32)> {
+    if width == 0 || height == 0 || !frame_x.is_finite() || !frame_y.is_finite() {
+        return None;
+    }
+    let scale = (width as f32 / canvas.size.x).min(height as f32 / canvas.size.y);
+    let pad_x = (width as f32 - canvas.size.x * scale) * 0.5;
+    let pad_y = (height as f32 - canvas.size.y * scale) * 0.5;
+    Some(((frame_x - pad_x) / scale, (frame_y - pad_y) / scale))
+}
+
 /// A Live2D model and its decoded atlases. The host drives parameters and rendering.
 pub struct Live2dModel {
     model: core::Model,
     textures: Vec<raster::Texture>,
-    folder: PathBuf,
-    motions: BTreeMap<String, Vec<MotionReference>>,
-    expressions: Vec<ExpressionReference>,
-    pose: Option<String>,
-    physics: Option<String>,
+    metadata: ModelMetadata,
 }
 
 impl Live2dModel {
@@ -115,9 +439,8 @@ impl Live2dModel {
         let root = manifest_path
             .parent()
             .ok_or(Error::Invalid("missing model directory"))?;
-        let bytes = read_bounded(&manifest_path, 2 * 1024 * 1024)?;
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-        let manifest: Manifest = serde_json::from_slice(bytes).map_err(Error::Manifest)?;
+        let bytes = read_bounded(&manifest_path, MAX_METADATA_BYTES)?;
+        let manifest: Manifest = animation::parse_json(&bytes)?;
         if manifest.version != 3 || !(1..=16).contains(&manifest.file_references.textures.len()) {
             return Err(Error::Invalid(
                 "expected a version 3 model with 1 to 16 textures",
@@ -138,64 +461,58 @@ impl Live2dModel {
         Ok(Self {
             model,
             textures,
-            folder: root.to_owned(),
-            motions: manifest.file_references.motions,
-            expressions: manifest.file_references.expressions,
-            pose: manifest.file_references.pose,
-            physics: manifest.file_references.physics,
+            metadata: ModelMetadata {
+                folder: root.to_owned(),
+                motions: manifest.file_references.motions,
+                expressions: manifest.file_references.expressions,
+                pose: manifest.file_references.pose,
+                physics: manifest.file_references.physics,
+                display_info: manifest.file_references.display_info,
+                user_data: manifest.file_references.user_data,
+                groups: manifest.groups,
+                hit_areas: manifest.hit_areas,
+            },
         })
     }
 
     /// Loads a motion from the model's manifest by group and zero-based index.
     pub fn motion(&self, group: &str, index: usize) -> Result<Option<animation::Motion>> {
-        let Some(motion) = self
-            .motions
-            .get(group)
-            .and_then(|motions| motions.get(index))
-        else {
-            return Ok(None);
-        };
-        let path = model_asset(&self.folder, &motion.file)?;
-        animation::Motion::open_with_fades(&path, motion.fade_in_time, motion.fade_out_time)
-            .map(Some)
+        self.metadata.motion(group, index)
     }
 
     /// Loads the first motion in the authored Idle group, if one is present.
     pub fn idle_motion(&self) -> Result<Option<animation::Motion>> {
-        let Some(group) = self
-            .motions
-            .keys()
-            .find(|name| name.eq_ignore_ascii_case("idle"))
-        else {
-            return Ok(None);
-        };
-        self.motion(group, 0)
+        self.metadata.idle_motion()
+    }
+
+    /// Returns the sorted motion group names declared in the manifest.
+    pub fn motion_groups(&self) -> Vec<&str> {
+        self.metadata.motion_groups()
+    }
+
+    /// Returns the number of motions declared in `group`.
+    pub fn motion_count(&self, group: &str) -> usize {
+        self.metadata.motion_count(group)
+    }
+
+    /// Returns the motion metadata entries declared in `group`.
+    pub fn motions_in_group(&self, group: &str) -> &[MotionInfo] {
+        self.metadata.motions_in_group(group)
     }
 
     /// Loads an expression exposed by name in the model's manifest.
     pub fn expression(&self, name: &str) -> Result<Option<animation::Expression>> {
-        let Some(expression) = self
-            .expressions
-            .iter()
-            .find(|expression| expression.name == name)
-        else {
-            return Ok(None);
-        };
-        let path = model_asset(&self.folder, &expression.file)?;
-        animation::Expression::open(&path).map(Some)
+        self.metadata.expression(name)
+    }
+
+    /// Returns the expression names declared in the manifest.
+    pub fn expression_names(&self) -> Vec<&str> {
+        self.metadata.expression_names()
     }
 
     /// Loads the authored physics rig using this model's parameter ranges.
     pub fn physics(&self) -> Result<Option<physics::Physics>> {
-        self.physics
-            .as_deref()
-            .map(|path| {
-                physics::Physics::open(
-                    &model_asset(&self.folder, path)?,
-                    &self.model.parameter_ranges(),
-                )
-            })
-            .transpose()
+        self.metadata.physics(&self.model)
     }
 
     /// Returns the valid range and default for each authored parameter.
@@ -203,12 +520,86 @@ impl Live2dModel {
         self.model.parameter_ranges()
     }
 
+    /// Returns the authored part IDs in Cubism Core order.
+    pub fn part_ids(&self) -> &[String] {
+        self.model.part_ids()
+    }
+
+    /// Returns the authored drawable IDs in Cubism Core order.
+    pub fn drawable_ids(&self) -> &[String] {
+        self.model.drawable_ids()
+    }
+
     /// Loads the optional part transition table declared by the model.
     pub fn pose_controller(&self) -> Result<Option<pose::PoseController>> {
-        self.pose
-            .as_deref()
-            .map(|path| pose::PoseController::open(&model_asset(&self.folder, path)?))
-            .transpose()
+        self.metadata.pose_controller()
+    }
+
+    /// Loads the optional `.cdi3.json` display info declared by the model.
+    pub fn display_info(&self) -> Result<Option<DisplayInfo>> {
+        self.metadata.display_info()
+    }
+
+    /// Loads the optional `.userdata3.json` metadata declared by the model.
+    pub fn user_data(&self) -> Result<Option<ModelUserData>> {
+        self.metadata.user_data()
+    }
+
+    /// Returns all named groups declared in `.model3.json`.
+    pub fn groups(&self) -> &[ModelGroup] {
+        self.metadata.groups()
+    }
+
+    /// Returns parameter IDs listed under the `EyeBlink` group.
+    pub fn eye_blink_parameters(&self) -> Vec<&str> {
+        self.metadata.parameter_group_ids("EyeBlink")
+    }
+
+    /// Returns parameter IDs listed under the `LipSync` group.
+    pub fn lip_sync_parameters(&self) -> Vec<&str> {
+        self.metadata.parameter_group_ids("LipSync")
+    }
+
+    /// Returns all hit areas declared in `.model3.json`.
+    pub fn hit_areas(&self) -> &[HitArea] {
+        self.metadata.hit_areas()
+    }
+
+    /// Hit-tests all declared hit areas at `(canvas_x, canvas_y)` in the model's
+    /// native canvas pixel space (`[0, canvas_width] x [0, canvas_height]`, top-left origin)
+    /// and returns the matched hit-area `Name`s.
+    pub fn hit_test(&self, canvas_x: f32, canvas_y: f32) -> Vec<&str> {
+        self.metadata.hit_test(&self.model, canvas_x, canvas_y)
+    }
+
+    /// Hit-tests all declared hit areas at `(frame_x, frame_y)` on a rendered
+    /// `(width, height)` frame (matching `render(width, height)`).
+    pub fn hit_test_frame(
+        &self,
+        frame_x: f32,
+        frame_y: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<&str>> {
+        self.metadata
+            .hit_test_frame(&self.model, frame_x, frame_y, width, height)
+    }
+
+    /// Hit-tests a specific drawable ID at `(canvas_x, canvas_y)` in the model's
+    /// native canvas pixel space.
+    pub fn hit_test_drawable(&self, drawable_id: &str, canvas_x: f32, canvas_y: f32) -> bool {
+        self.model
+            .hit_test_drawable(drawable_id, canvas_x, canvas_y)
+    }
+
+    /// Returns the current model-level opacity multiplier in `[0.0, 1.0]`.
+    pub fn model_opacity(&self) -> f32 {
+        self.model.model_opacity()
+    }
+
+    /// Updates the model-level opacity multiplier, clamped to `[0.0, 1.0]`.
+    pub fn set_model_opacity(&mut self, opacity: f32) -> Result<bool> {
+        self.model.set_model_opacity(opacity)
     }
 
     /// Returns the authored defaults for all parameters and part opacities.
@@ -216,12 +607,12 @@ impl Live2dModel {
         self.model.default_model_pose()
     }
 
-    /// Applies model parameters and part opacities in one Core update.
+    /// Applies model parameters, part opacities, and model opacity in one Core update.
     pub fn apply_model_pose(&mut self, pose: &animation::ModelPose) -> Result<bool> {
         self.model.apply_model_pose(pose)
     }
 
-    /// Updates a named Cubism parameter, clamped to the model's range.
+    /// Updates a named Cubism parameter (wrapping repeat parameters or clamping others).
     /// Returns true when a parameter changed.
     pub fn set_parameter(&mut self, name: &str, value: f32) -> Result<bool> {
         self.model.set_parameter(name, value)
@@ -256,17 +647,41 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn model_asset(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
-    let path = Path::new(relative);
-    if path.as_os_str().is_empty()
-        || path
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-    {
+fn normalize_relative_path(relative: &str) -> Result<PathBuf> {
+    if relative.is_empty() || relative.contains('\0') {
         return Err(Error::Invalid(
             "model asset must be relative to the model directory",
         ));
     }
+    let normalized = relative.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return Err(Error::Invalid(
+            "model asset must be relative to the model directory",
+        ));
+    }
+    let path = Path::new(&normalized);
+    let mut has_normal = false;
+    for part in path.components() {
+        match part {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::Invalid(
+                    "model asset must be relative to the model directory",
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(Error::Invalid(
+            "model asset must be relative to the model directory",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn model_asset(root: &Path, relative: &str) -> Result<PathBuf> {
+    let path = normalize_relative_path(relative)?;
     let path = fs::canonicalize(root.join(path))?;
     if !path.starts_with(root) {
         return Err(Error::Invalid(
@@ -274,4 +689,151 @@ fn model_asset(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
         ));
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_manifest_groups_hit_areas_and_bom() {
+        let mut json = Vec::from([0xef, 0xbb, 0xbf]);
+        json.extend_from_slice(
+            br#"{
+            "Version": 3,
+            "FileReferences": {
+                "Moc": "model\\avatar.moc3",
+                "Textures": ["tex\\t0.png"],
+                "Physics": "model\\avatar.physics3.json",
+                "Pose": "model\\avatar.pose3.json",
+                "DisplayInfo": "model\\avatar.cdi3.json",
+                "UserData": "model\\avatar.userdata3.json",
+                "Motions": {
+                    "Idle": [
+                        {"File": "motions\\idle.motion3.json", "FadeInTime": -1, "FadeOutTime": 0}
+                    ]
+                },
+                "Expressions": [
+                    {"Name": "happy", "File": "exp\\happy.exp3.json"}
+                ]
+            },
+            "Groups": [
+                {"Target": "Parameter", "Name": "EyeBlink", "Ids": ["ParamEyeLOpen", "ParamEyeROpen"]},
+                {"Target": "Parameter", "Name": "LipSync", "Ids": ["ParamMouthOpenY"]},
+                {"Target": "PartOpacity", "Name": "Custom", "Ids": ["PartHair"]}
+            ],
+            "HitAreas": [
+                {"Id": "HitAreaHead", "Name": "Head"},
+                {"Id": "HitAreaBody", "Name": "Body"}
+            ]
+        }"#,
+        );
+        let manifest: Manifest = animation::parse_json(&json).unwrap();
+        assert_eq!(manifest.version, 3);
+        assert_eq!(
+            manifest.file_references.display_info.as_deref(),
+            Some("model\\avatar.cdi3.json")
+        );
+        assert_eq!(
+            manifest.file_references.user_data.as_deref(),
+            Some("model\\avatar.userdata3.json")
+        );
+        assert_eq!(manifest.groups.len(), 3);
+        assert_eq!(manifest.groups[0].name, "EyeBlink");
+        assert_eq!(
+            manifest.groups[0].ids,
+            vec!["ParamEyeLOpen", "ParamEyeROpen"]
+        );
+        assert_eq!(manifest.hit_areas.len(), 2);
+        assert_eq!(manifest.hit_areas[0].name, "Head");
+        assert_eq!(
+            manifest.file_references.motions["Idle"][0].fade_in_time,
+            Some(-1.0)
+        );
+        assert_eq!(
+            manifest.file_references.motions["Idle"][0].fade_out_time,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn parses_cdi3_display_info_and_userdata3_with_bom() {
+        let mut cdi_bytes = Vec::from([0xef, 0xbb, 0xbf]);
+        cdi_bytes.extend_from_slice(
+            br#"{
+            "Version": 3,
+            "Parameters": [{"Id": "ParamAngleX", "GroupId": "ParamGroupFace", "Name": "Angle X"}],
+            "ParameterGroups": [{"Id": "ParamGroupFace", "GroupId": "", "Name": "Face"}],
+            "Parts": [{"Id": "PartHead", "Name": "Head"}]
+        }"#,
+        );
+        let info = DisplayInfo::parse(&cdi_bytes).unwrap();
+        assert_eq!(info.parameter_name("ParamAngleX"), Some("Angle X"));
+        assert_eq!(info.parameter_group_name("ParamGroupFace"), Some("Face"));
+        assert_eq!(info.part_name("PartHead"), Some("Head"));
+        assert_eq!(info.part_name("Missing"), None);
+
+        let mut ud_bytes = Vec::from([0xef, 0xbb, 0xbf]);
+        ud_bytes.extend_from_slice(
+            br#"{
+            "Version": 3,
+            "Meta": {"UserDataCount": 2, "TotalUserDataSize": 10},
+            "UserData": [
+                {"Target": "ArtMesh", "Id": "ArtMeshBody", "Value": "cloth"},
+                {"Target": "Part", "Id": "PartArm", "Value": "limb"}
+            ]
+        }"#,
+        );
+        let ud = ModelUserData::parse(&ud_bytes).unwrap();
+        assert_eq!(ud.for_drawable("ArtMeshBody"), Some("cloth"));
+        assert_eq!(ud.get("Part", "PartArm"), Some("limb"));
+        assert_eq!(ud.for_drawable("Missing"), None);
+    }
+
+    #[test]
+    fn normalizes_windows_paths_and_rejects_traversal() {
+        assert_eq!(
+            normalize_relative_path("motion\\hiyori_m01.motion3.json").unwrap(),
+            PathBuf::from("motion/hiyori_m01.motion3.json")
+        );
+        assert_eq!(
+            normalize_relative_path("./tex/00.png").unwrap(),
+            PathBuf::from("./tex/00.png")
+        );
+        for bad in [
+            "",
+            ".",
+            "../secret.moc3",
+            "a\\..\\secret.moc3",
+            "/etc/passwd",
+            "\\Windows\\System32",
+            "C:foo.moc3",
+            "C:/foo.moc3",
+            "foo\0bar",
+        ] {
+            assert!(
+                normalize_relative_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_to_canvas_maps_aspect_preserving_letterbox() {
+        let canvas = core::Canvas {
+            size: scene::Point {
+                x: 2000.0,
+                y: 1000.0,
+            },
+            origin: scene::Point {
+                x: 1000.0,
+                y: 500.0,
+            },
+            pixels_per_unit: 500.0,
+        };
+        // Into 1000x1000 square frame: scale = 0.5, pad_x = 0, pad_y = 250.
+        let (cx, cy) = frame_to_canvas(&canvas, 500.0, 500.0, 1000, 1000).unwrap();
+        assert!((cx - 1000.0).abs() < 1e-4);
+        assert!((cy - 500.0).abs() < 1e-4);
+    }
 }

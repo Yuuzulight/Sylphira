@@ -170,11 +170,6 @@ impl Scene<'_> {
         if self.part_offscreens.len() != part_count {
             return Err(Error::Invalid("mismatched Cubism part offscreen table"));
         }
-        for &parent in &self.part_parents {
-            if parent.is_some_and(|index| index >= part_count) {
-                return Err(Error::Invalid("invalid Cubism parent part index"));
-            }
-        }
         for &offscreen in &self.part_offscreens {
             if offscreen.is_some_and(|index| index >= offscreen_count) {
                 return Err(Error::Invalid("invalid Cubism part offscreen index"));
@@ -192,30 +187,7 @@ impl Scene<'_> {
         }
 
         // Resolve the nearest enclosing offscreen for each part (including itself).
-        let mut part_enclosing = vec![None; part_count];
-        for (start, slot) in part_enclosing.iter_mut().enumerate() {
-            let mut cursor = Some(start);
-            for _ in 0..=part_count {
-                let Some(part) = cursor else {
-                    break;
-                };
-                if let Some(offscreen) = self.part_offscreens[part] {
-                    *slot = Some(offscreen);
-                    break;
-                }
-                cursor = self.part_parents[part];
-            }
-            // Also verify the rest of the ancestor chain has no cycle.
-            let mut verify = cursor;
-            let mut steps = 0;
-            while let Some(part) = verify {
-                steps += 1;
-                if steps > part_count {
-                    return Err(Error::Invalid("cyclic Cubism part hierarchy"));
-                }
-                verify = self.part_parents[part];
-            }
-        }
+        let part_enclosing = resolve_part_enclosing(&self.part_parents, &self.part_offscreens)?;
 
         // Resolve parent offscreen for each offscreen via its owner part's parent.
         let mut offscreen_parent = vec![None; offscreen_count];
@@ -292,6 +264,45 @@ impl Scene<'_> {
             max_depth,
         })
     }
+}
+
+pub(crate) fn resolve_part_enclosing(
+    part_parents: &[Option<usize>],
+    part_offscreens: &[Option<usize>],
+) -> Result<Vec<Option<usize>>> {
+    let part_count = part_parents.len();
+    if part_offscreens.len() != part_count {
+        return Err(Error::Invalid("mismatched Cubism part offscreen table"));
+    }
+    for &parent in part_parents {
+        if parent.is_some_and(|index| index >= part_count) {
+            return Err(Error::Invalid("invalid Cubism parent part index"));
+        }
+    }
+    let mut part_enclosing = vec![None; part_count];
+    for (start, slot) in part_enclosing.iter_mut().enumerate() {
+        let mut cursor = Some(start);
+        for _ in 0..=part_count {
+            let Some(part) = cursor else {
+                break;
+            };
+            if let Some(offscreen) = part_offscreens[part] {
+                *slot = Some(offscreen);
+                break;
+            }
+            cursor = part_parents[part];
+        }
+        let mut verify = cursor;
+        let mut steps = 0;
+        while let Some(part) = verify {
+            steps += 1;
+            if steps > part_count {
+                return Err(Error::Invalid("cyclic Cubism part hierarchy"));
+            }
+            verify = part_parents[part];
+        }
+    }
+    Ok(part_enclosing)
 }
 
 #[cfg(test)]
