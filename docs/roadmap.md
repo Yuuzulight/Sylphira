@@ -24,8 +24,10 @@ avatars on the CPU, a benchmark with real numbers, docs and CI config.
 ## M3: Live2D
 
 - Bring-your-own Cubism Core loader (never vendored).
-- Port what Mana's launcher already proves: physics, blinks, visemes, motions,
-  expressions, mip-mapped textures.
+- Bring over Mana's own logic (blinks, visemes, mip-mapped textures). Physics,
+  motions and expressions come from Live2D's public file specs, not from the
+  Cubism Framework or Mana's port of it: the framework's licence forbids
+  porting it (see [live2d-design.md](live2d-design.md)).
 - Apply to Live2D for the Expandable Application licence before any release.
 
 ## M4: 3D and outputs
