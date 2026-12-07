@@ -81,12 +81,22 @@ struct CurveFile {
     fade_out_time: Option<f32>,
 }
 
+pub(crate) enum ChannelTarget<'a> {
+    Parameter(&'a str),
+    Part(&'a str),
+    ModelOpacity,
+    EyeBlink,
+    LipSync,
+}
+
+#[derive(Clone)]
 enum ModelChannel {
     Opacity,
     EyeBlink,
     LipSync,
 }
 
+#[derive(Clone)]
 pub struct Motion {
     duration: f32,
     repeating: bool,
@@ -99,6 +109,7 @@ pub struct Motion {
     unsupported_curves: usize,
 }
 
+#[derive(Clone)]
 struct Curve {
     id: String,
     first: Key,
@@ -113,11 +124,13 @@ struct Key {
     value: f32,
 }
 
+#[derive(Clone)]
 struct Segment {
     end: Key,
     kind: Interpolation,
 }
 
+#[derive(Clone)]
 enum Interpolation {
     Linear,
     Cubic(Key, Key),
@@ -384,6 +397,51 @@ impl Motion {
         let alpha = self.curve_alpha(curve, elapsed, time, weight);
         *value = mix(*value, curve.at(time), alpha);
     }
+
+    /// Evaluates each curve in the motion at `elapsed` without mutating a pose,
+    /// returning `false` if `elapsed` is outside a non-looping clip or invalid.
+    pub(crate) fn sample_channels(
+        &self,
+        elapsed: f32,
+        weight: f32,
+        mut emit: impl FnMut(ChannelTarget<'_>, f32, f32, f32),
+    ) -> bool {
+        let Some(time) = self.sample_time(elapsed, weight) else {
+            return false;
+        };
+        let part_weight = weight.clamp(0.0, 1.0);
+        for curve in &self.parameters {
+            let alpha = self.curve_alpha(curve, elapsed, time, weight);
+            emit(
+                ChannelTarget::Parameter(&curve.id),
+                curve.at(time),
+                alpha,
+                part_weight,
+            );
+        }
+        for curve in &self.parts {
+            emit(
+                ChannelTarget::Part(&curve.id),
+                curve.at(time),
+                part_weight,
+                part_weight,
+            );
+        }
+        for (channel, curve) in &self.model_curves {
+            if weight <= 0.0 {
+                continue;
+            }
+            let alpha = self.curve_alpha(curve, elapsed, time, weight);
+            let value = curve.at(time);
+            let target = match channel {
+                ModelChannel::Opacity => ChannelTarget::ModelOpacity,
+                ModelChannel::EyeBlink => ChannelTarget::EyeBlink,
+                ModelChannel::LipSync => ChannelTarget::LipSync,
+            };
+            emit(target, value, alpha, part_weight);
+        }
+        true
+    }
 }
 
 impl Curve {
@@ -523,13 +581,14 @@ struct ExpressionFile {
     parameters: Vec<ExpressionParameter>,
 }
 
+#[derive(Clone)]
 pub struct Expression {
     fade_in_time: f32,
     fade_out_time: f32,
     parameters: Vec<ExpressionParameter>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ExpressionParameter {
     id: String,
@@ -538,7 +597,7 @@ struct ExpressionParameter {
     blend: Blend,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 enum Blend {
     #[default]
     Add,
