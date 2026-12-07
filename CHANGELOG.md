@@ -13,6 +13,7 @@
   picture change (was an index swap).
 - `sylphira-ffi`: C ABI (`cdylib`) with a generated header for non-Rust hosts.
 - Benchmark (`cargo bench`), docs, ADRs 0001–0005, CI config.
+- Fuzz target for the PNG decoder (`cargo +nightly fuzz run png_decode`), run in CI.
 - Licensed under MIT OR Apache-2.0.
 - CI runs `cargo deny check` (licence allow-list and advisories).
 - Research: PNGTuber-Plus `.save` format documented in

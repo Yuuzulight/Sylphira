@@ -1,0 +1,24 @@
+[package]
+name = "sylphira-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sylphira = { path = "../crates/sylphira" }
+
+[[bin]]
+name = "png_decode"
+path = "fuzz_targets/png_decode.rs"
+test = false
+doc = false
+bench = false
+
+# Not a member of the root workspace: it needs nightly.
+[workspace]
+members = ["."]

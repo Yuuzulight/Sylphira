@@ -27,6 +27,25 @@ cbindgen --config crates/sylphira-ffi/cbindgen.toml --crate sylphira-ffi --outpu
 If it touches anything in the hot path (setters, `frame()`, loading), run
 `cargo bench` before and after and put both numbers in the PR.
 
+## Fuzzing
+
+The PNG decoder has a [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html)
+target. It needs nightly:
+
+```
+cargo install cargo-fuzz
+cargo +nightly fuzz run png_decode -- -max_total_time=60
+```
+
+Every new importer (animated sprites, Live2D zips, VRM) gets its own target
+in `fuzz/fuzz_targets/`, with a seed or two you generated yourself in
+`fuzz/corpus/<target>/seed-*`. A crash file goes in as a unit test next to
+the fix.
+
+On Windows, put the folder holding `clang_rt.asan_dynamic-x86_64.dll` (under
+the Visual Studio MSVC `bin\Hostx64\x64`) on `PATH` first, or the target
+won't start.
+
 ## Rules
 
 - **No proprietary binaries.** Never commit Cubism Core, Spine runtimes or

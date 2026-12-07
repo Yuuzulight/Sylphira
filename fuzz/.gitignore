@@ -1,0 +1,6 @@
+target
+artifacts
+coverage
+# Corpus growth stays local; only the hand-made seeds are committed.
+corpus/*/*
+!corpus/*/seed-*
