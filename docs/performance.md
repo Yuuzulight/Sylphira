@@ -20,6 +20,20 @@ median of 15 runs.
 | Arbiter: 2× `set` + `resolve` | 6.3 ns per call |
 | `frame()` (borrow, no copy) | 0.5 ns per call |
 
+Whole-process memory, from the same benchmark (taken right after each load,
+before the timing runs; within 0.1 MiB on three runs):
+
+| Moment | Working set (RSS) | Private |
+|---|---|---|
+| Baseline, before loading | 4.7 MiB | 1.1 MiB |
+| Static avatar loaded (1 picture) | 11.0 MiB | 7.2 MiB |
+| Sprite avatar loaded (10 pictures) | 65.1 MiB | 61.3 MiB |
+
+On Windows, working set is `WorkingSetSize` and private is `PrivateUsage`
+(the private commit charge), both from `GetProcessMemoryInfo`. On Linux the
+benchmark reads `VmRSS` and `RssAnon` from `/proc/self/status`; I have only
+run it on Windows. Elsewhere it prints "not measured".
+
 What these mean:
 
 - **Idle cost is zero by construction.** The engine has no timer and no
@@ -30,10 +44,12 @@ What these mean:
   It happens once.
 - **Memory is the real cost:** 6 MiB per full-size picture, decoded and kept.
   Ten full-size pictures is 60 MiB. See "Next" below.
+- **The pixels are almost all of the process.** Ten pictures add 60.2 MiB of
+  private memory over the baseline against 60.0 MiB of pixels, so the
+  decoder and allocator leave about 0.2 MiB behind once loading is done.
 
 ## Not measured yet
 
-- Process RSS and private working set (needs a small Windows/Linux probe).
 - CPU and GPU use in a real host. The engine itself does no presenting; the
   host's blit is the next cost to measure, in Mana.
 - Any GPU format. None exists yet.
@@ -47,7 +63,6 @@ I won't put numbers here that I haven't run.
 - **Share the base.** State pictures often differ from `idle.png` only around
   the face. Storing differences against the base is the step after cropping.
 - **Decode lazily.** Decode rare state pictures on first use, not at load.
-- **RSS probe in the benchmark,** so memory claims cover the whole process.
 
 ## Reference point: Mana today
 
