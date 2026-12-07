@@ -169,3 +169,24 @@ those channels, the per-channel mean absolute error divided by the
 reference channel's excursion had a median of **0.48%** and a 90th
 percentile of **2.51%**. VTube Studio comparisons and other tracking
 sequences are still pending.
+
+## Sylphira 1.0.0 Standalone Host (`sylphira-host` 1080p60 GPU)
+
+Release build on Windows 11 with an NVIDIA GeForce RTX 5080 (Vulkan), running
+`sylphira-host` with `--headless-benchmark 600 --size 1920x1080`. Each run drives
+the full animated `Live2dPlayer` pipeline (motions, blinking, breathing,
+lip-sync, simulated 60 Hz head-turn tracking, physics, and pose transitions)
+through GPU completion:
+
+| Model | Complexity | p50 | p95 | p99 | max | Over 16.7 ms | Working set (RSS) / Private |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `hiyori_free_t08` | 83 drawables, 29 params | 0.262 ms | 0.345 ms | 0.445 ms | 0.558 ms | 0 / 600 (0.00%) | 196.33 MiB / 292.00 MiB |
+| `hiyori_pro_t11` | 134 drawables, 70 params, pose + physics | 0.298 ms | 0.410 ms | 0.500 ms | 0.607 ms | 0 / 600 (0.00%) | 196.24 MiB / 292.06 MiB |
+| `mana` | 83 drawables, 29 params, 9 expressions | 0.256 ms | 0.344 ms | 0.459 ms | 0.578 ms | 0 / 600 (0.00%) | 196.08 MiB / 292.26 MiB |
+| `huohuo` | 326 drawables, 157 params, physics | 1.415 ms | 1.796 ms | 2.006 ms | 2.396 ms | 0 / 600 (0.00%) | 461.57 MiB / 865.98 MiB |
+| `大肥鱼` (`deepseek-chan`) | Cubism 5 MOC3, 715 drawables, 509 params, 5×4096 textures, 131 physics groups, 23 expressions | 3.258 ms | 3.941 ms | 4.339 ms | 5.489 ms | 0 / 600 (0.00%) | 478.96 MiB / 834.47 MiB |
+
+A 7-stage visual qualification sequence (`01_neutral` through
+`07_head_turn_physics`) also passed at `1280x720` across the animated rigs.
+Side-by-side live OBS recording against VTube Studio on the same recorded
+webcam/audio stream remains an external manual comparison step.

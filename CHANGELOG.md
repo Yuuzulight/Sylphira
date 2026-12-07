@@ -1,29 +1,51 @@
 # Changelog
 
-## Unreleased
+## [1.0.0] - 2026-12-08
 
-- Avatar states, `{ open, form }` lip-sync and the state arbiter, matching
-  Mana's state names and hold-time rules.
-- `Arbiter::next_deadline()` gives the time a held state or the Done beat next
-  expires, so hosts can schedule one `resolve` call instead of polling.
+### Core Engine (`sylphira`, `sylphira-ffi`)
+
+- Avatar states, `{ open, form }` lip-sync, and `Arbiter` state resolution with
+  `Arbiter::next_deadline()` for event-driven scheduling without polling.
 - `Avatar` trait with capability flags and redraw-on-change setters.
-- `AnimatedAvatar` (GIF, APNG, animated WebP) and the `Avatar` animation clock,
-  `next_frame_due` and `advance`.
-- `StaticAvatar` and `SpriteAvatar` (PNGTuber-style folders), CPU only.
-- `SpriteAvatar` keeps only the visible box of each picture: 60.0 to 34.8 MiB
-  of pixels for ten pictures that are 48% visible, at about 0.18 ms per
-  picture change (was an index swap).
-- `sylphira-ffi`: C ABI (`cdylib`) with a generated header for non-Rust hosts.
-- Benchmark (`cargo bench`), docs, ADRs 0001–0005, CI config.
-- Fuzz target for the PNG decoder (`cargo +nightly fuzz run png_decode`), run in CI.
-- Licensed under MIT OR Apache-2.0.
-- CI runs `cargo deny check` (licence allow-list and advisories).
-- Research: PNGTuber-Plus `.save` format documented in
-  `docs/formats/pngtuber-plus.md`, with an import recommendation (#8).
-- Live2D design doc (bring-your-own Cubism Core, CPU first, port list, draft
-  Expandable Application request).
-- `sylphira-live2d`: direct Cubism Core preview crate with CPU reference
-  rasterizer, `wgpu` transparent GPU renderer (`gpu` feature), `winit` desktop
-  viewer (`viewer` feature), Cubism 5.3+ extended color blending (all 18
-  `csmColorBlendType_*` modes) and nested offscreen composition, pose groups,
-  authored motions/expressions, and fixed-step physics.
+- `StaticAvatar`, cropped `SpriteAvatar` (PNGTuber folders), and
+  `AnimatedAvatar` (GIF, APNG, animated WebP) on the CPU.
+- `sylphira-ffi`: C ABI (`cdylib`) with generated `sylphira.h` header.
+- Fuzz target (`png_decode`), `cargo deny` advisory/licence checks, and
+  `cargo bench` suite.
+
+### Live2D Renderer & Playback (`sylphira-live2d`)
+
+- Bring-your-own Cubism Core loader supporting Cubism 3 through 5 (up to MOC3
+  v5.3) with CPU reference rasterizer and `wgpu` mipmapped transparent GPU
+  renderer (`gpu` feature).
+- Classic and extended Cubism 5 color blend modes (all 18 `csmColorBlendType_*`
+  modes) and nested offscreen composition with clipping/inverted masks.
+- `Live2dPlayer` and `Live2dAvatar` (`Avatar` trait integration) implementing the
+  10-step Cubism evaluation pipeline: priority motion playback (`Idle`,
+  `Normal`, `Force`) with idle shuffling/sequencing, motion `Model` curves
+  (`Opacity`, `EyeBlink`, `LipSync`), `UserData` timeline events, crossfaded +
+  overlay expressions, procedural blinking/breathing/look-at, pose groups,
+  repeat parameter wrapping, and fixed-step physics.
+- Model metadata & interaction: `.cdi3.json` (`DisplayInfo`), `.userdata3.json`
+  (`ModelUserData`), and `HitAreas` triangle hit-testing (`hit_test`,
+  `hit_test_frame`, `hit_test_drawable`).
+
+### Live Tracking & Audio Lip-Sync (`sylphira-live2d`)
+
+- `TrackingController` with per-channel configuration, exponential smoothing,
+  neutral-pose calibration, and graceful tracking loss recovery.
+- Pure-Rust UDP packet decoders for OSC/VMC (`parse_vmc_packet`),
+  iFacialMocap (`parse_ifacialmocap_packet`), and JSON (`parse_json_packet`).
+- Pure-Rust PCM `f32`/`i16` audio lip-sync analyzer (`AudioLipSyncAnalyzer`)
+  producing smoothed `{ open, form }` `LipSync` frames.
+
+### Standalone Host (`sylphira-host`)
+
+- Windows/desktop GPU presenter with transparent borderless always-on-top OBS
+  capture mode (`--transparent`, `--borderless`, `--always-on-top`),
+  `--chroma-key`, hit-tested click/drag interactions, and hotkeys.
+- Live tracking integration via `--vmc-udp`, `--ifacialmocap-udp`,
+  `--json-udp`, and `--follow-cursor`.
+- Qualification tooling: `--headless-benchmark` (verified 1080p60 GPU with
+  `0 / 600` frames over `16.7 ms` across 5 reference rigs) and
+  `--dump-sequence` (7-stage pose PNG export).

@@ -1446,7 +1446,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "sylphira"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "gif",
  "image-webp",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-ffi"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "png",
  "sylphira",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-host"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "png",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-live2d"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "libloading 0.9.1",
