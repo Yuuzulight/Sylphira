@@ -20,6 +20,29 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz run png_decode -- -max_total_time=60
+
+  header:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cbindgen --locked --version 0.29.4
+      - run: cbindgen --config crates/sylphira-ffi/cbindgen.toml --crate sylphira-ffi --output crates/sylphira-ffi/include/sylphira.h
+      - run: git diff --exit-code crates/sylphira-ffi/include/sylphira.h
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
   msrv:
     runs-on: ubuntu-latest
     steps:
