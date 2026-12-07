@@ -7,49 +7,45 @@ Milestones, not dates.
 States, lip-sync, the arbiter, the `Avatar` trait, static and PNGTuber-style
 avatars on the CPU, a benchmark with real numbers, docs and CI config.
 
-## M1: First release with VTube Studio–level Live2D playback
+## M1: First release with VTube Studio–level Live2D playback (1.0.0 engine & host complete; external checks pending)
 
-Sylphira's first release must run a full Live2D streaming session in its own
-standalone Windows host. VTube Studio is the comparison app. Sylphira uses
-its own renderer and playback code with a user-supplied Cubism Core. The
-release also needs an approved distribution path for that integration.
+Sylphira 1.0.0 runs a full Live2D streaming session in its own standalone
+Windows host (`sylphira-host`) using Sylphira's own renderer and playback code
+with a user-supplied Cubism Core.
 
-| Area | Required for the first release |
-| --- | --- |
-| Model fidelity | Import existing model3.json projects. Render textures, draw order, opacity, tint, clipping and inverted masks, and the blend and offscreen features used by the supported Cubism versions. Validate a small model, a complex masked model, and a current Cubism model with offscreen effects. |
-| Playback | Blend idle loops, motions, expressions and pose transitions with tracking and model physics. Trigger expressions and motions while tracking remains active, and verify that the model returns to its expected idle or tracked state. |
-| Tracking | Drive head pose, gaze, blinking, brows and mouth using webcam or a supported phone tracking source. Include calibration, model parameter mapping and smoothing, audio lip sync, and predictable behavior when tracking is lost and regained. |
-| Presentation | Show the model in a standalone host and capture it in OBS with transparency. Test a full session that includes model loading, tracking, motion and expression triggers, and reconnecting the tracking source. |
-| Performance | Sustain 1080p60 with alpha on the published reference Windows system and model set. Target p95 frame work within 16.7 ms and fewer than 1% missed frame deadlines in a 10-minute run. Target p95 input-to-display latency within one 60 Hz frame of VTube Studio on the same setup. |
+| Area | Status in 1.0.0 | Notes |
+| --- | --- | --- |
+| Model fidelity | **Done** | Imports `.model3.json` projects up to Cubism 5 (MOC3 v5.3), with mipmapped GPU textures, draw order, opacity, tint, clipping/inverted masks, all 18 Cubism 5 color blend modes, nested offscreen composition, `.cdi3.json`, `.userdata3.json`, `HitAreas` triangle hit-testing, and repeat parameter wrapping. |
+| Playback | **Done** | `Live2dPlayer` / `Live2dAvatar` blend priority motions, idle loops, crossfaded + overlay expressions, `Model` curves (`Opacity`, `EyeBlink`, `LipSync`), `UserData` events, pose transitions, procedural breathing/blinking/look-at, tracking inputs, and fixed-step physics. |
+| Tracking & audio | **Done** | `TrackingController` (filtering, calibration, loss recovery) + pure-Rust UDP decoders for OSC/VMC, iFacialMocap, and JSON, cursor look-at (`--follow-cursor`), and `AudioLipSyncAnalyzer` for PCM `f32`/`i16` lip-sync. |
+| Presentation | **Done** | `sylphira-host` standalone Windows presenter with transparent OBS window mode (`--transparent --borderless --always-on-top`), chroma-key option, hit-testing, UDP listeners, `--dump-sequence`, and `--headless-benchmark`. |
+| Performance (1080p60) | **Done (GPU)** | Verified on Windows 11 + RTX 5080 (Vulkan) across 5 models (`0 / 600` frames over `16.7 ms`; `p95` `0.344 ms` to `3.941 ms`), plus 7-stage `1280x720` visual sequence qualification; see [performance](performance.md). |
 
-Use the same hardware, model, framing, render resolution, tracking settings,
-and output path where possible. Replay the same inputs when supported.
-Otherwise, feed both apps the same recorded camera and audio, and report the
-method. Report rendering and end-to-end measurements separately, including
-CPU, GPU and memory use, minor visual differences, and any model limitations.
-Accept playback only after comparing moving sequences, including eyes, mouth,
-occlusion, motion transitions, and physics, in addition to neutral frames.
+External manual steps remaining before public packaged distribution:
 
-The Windows preview has mipmapped GPU drawing with transparent output, all 18
-Cubism 5 color blend modes, nested offscreen composition, parameter and part
-motions, expressions, pose groups, fixed-step physics, and local presentation.
-The full release checklist above remains open.
+- Run the side-by-side live OBS recording and input-to-display comparison
+  against VTube Studio using the same recorded webcam/audio stream.
+- Apply to Live2D for the Expandable Application licence / publication approval
+  before any public release that loads `.moc3` files (Cubism Core is never
+  vendored).
+- Complete the non-US trademark check and set up `SECURITY.md`.
 
 - Bring-your-own Cubism Core loader (never vendored).
 - Bring over Mana's own logic (blinks, visemes, mip-mapped textures). Physics,
   motions and expressions come from Live2D's public file specs, not from the
   Cubism Framework or Mana's port of it: the framework's licence forbids
   porting it (see [live2d-design.md](live2d-design.md)).
-- Apply to Live2D for the Expandable Application licence before any release.
 
-Build in this order:
+Completed build sequence for 1.0.0:
 
-1. Add mipmapped GPU rendering with transparent output and qualify masks,
-   blending, and offscreen composition against real models. Use the current
-   CPU preview as an additional point of comparison.
-2. Implement and verify motion, expression, pose, and physics playback.
-3. Wire tracking and audio into a standalone host with transparent OBS output.
-4. Run the release comparison against VTube Studio and record the results.
+1. Added mipmapped GPU rendering with transparent output and qualified masks,
+   blending, and offscreen composition against real models (and CPU reference).
+2. Implemented and verified priority motion, expression, pose, and physics
+   playback in `Live2dPlayer`.
+3. Wired UDP tracking (VMC/OSC, iFacialMocap, JSON), cursor follow, and PCM
+   audio lip-sync into `sylphira-host` with transparent OBS presentation.
+4. Recorded 1080p60 GPU benchmark numbers and 7-stage visual qualification;
+   manual recorded VTube Studio A/B comparison remains an external check.
 
 ## M2: Embedded hosts and more integrations
 

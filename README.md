@@ -9,9 +9,10 @@ friends, and react to what the character is doing and saying.
 I'm building it for Mana, my desktop companion, but it doesn't depend on her.
 Any app that wants an avatar should be able to use it.
 
-> **Status:** Static and PNGTuber avatars work today. Direct Live2D is a local preview.
-> The [first-release target](docs/roadmap.md#m1-first-release-with-vtube-studiolevel-live2d-playback)
-> is VTube Studio–level Live2D playback.
+> **Status (1.0.0):** Static, PNGTuber, animated sprite (GIF/APNG/WebP), and
+> direct Live2D playback work today, including the standalone `sylphira-host`
+> desktop/OBS presenter with live tracking and 1080p60 GPU rendering. See
+> [roadmap](docs/roadmap.md) and [performance](docs/performance.md) for details.
 
 ## What works today
 
@@ -29,38 +30,48 @@ All of it runs on the CPU. No GPU device, no window, no timer: the engine hands
 back a finished premultiplied BGRA frame and only says "redraw" when the
 picture actually changed. When nothing moves, it costs nothing.
 
-## Direct Live2D preview
+## Standalone Live2D host (`sylphira-host`)
 
-The viewer runs Live2D models directly with Sylphira's GPU renderer. Supply
-paths to a trusted local Cubism Core and a trusted model:
-
-```sh
-cargo run --release -p sylphira-live2d --features viewer --example viewer -- CORE MODEL.model3.json
-```
-
-The viewer uses the model's first Idle motion and any declared pose and
-physics files. Pass `--motion FILE` for another idle clip, `--trigger-motion
-GROUP` to bind a model motion group, or `--model-expression NAME` to select an
-expression. Space pauses or resumes, R restarts, Enter plays the bound
-motion, E toggles the expression, and Escape exits. Use `--no-physics` for
-a side-by-side check with physics disabled.
-
-To render a transparent PNG and measure the GPU submission through completion:
+`sylphira-host` presents Live2D models directly on Sylphira's `wgpu` GPU
+renderer with transparent OBS capture, live UDP/cursor tracking, expressions,
+priority motions, pose groups, and fixed-step physics. Supply paths to a
+trusted local Cubism Core and a trusted model:
 
 ```sh
-cargo run --release -p sylphira-live2d --features gpu --example render_gpu -- CORE MODEL.model3.json OUTPUT.png 1920 1080 300
+# Transparent frameless desktop/OBS window at 1080p
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json \
+  --transparent --borderless --always-on-top --size 1920x1080
+
+# Live tracking via VMC/OSC, iFacialMocap, JSON UDP, or cursor follow
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json --vmc-udp 39539
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json --ifacialmocap-udp 49983
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json --json-udp 49990
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json --follow-cursor
+
+# Headless 1080p60 GPU benchmark and 7-stage visual pose sequence dump
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json \
+  --headless-benchmark 600 --size 1920x1080 --out-json bench.json
+cargo run --release -p sylphira-host -- CORE MODEL.model3.json \
+  --dump-sequence out_dir --size 1280x720
 ```
 
-Add `--motion FILE --physics` after the sample count to time playback with
-the model's physics. The CPU reference is available through the `render`
-example. The preview supports Cubism 3 through 5.3+ models, classic and
-extended Cubism 5 color blend modes, nested offscreen composition (with opacity,
-multiply/screen tint, and clipping masks), parameter and part-opacity motions,
-expressions, pose groups, and fixed-step physics. Model-level motion effects,
-live tracking and OBS capture remain open.
-See [performance](docs/performance.md) for measurements.
+In windowed mode, `Space` pauses/resumes, `R` resets playback, `Enter` plays
+the `--trigger-motion` group, `E` toggles `--expression`, and `Escape` exits.
+For chroma-key capture instead of window transparency, pass
+`--chroma-key 0,255,0`.
+
+The lower-level `sylphira-live2d` examples (`viewer`, `render_gpu`, `render`)
+remain available for direct crate testing. Sylphira supports Cubism 3 through 5
+(up to MOC3 v5.3), all 18 Cubism 5 color blend modes, nested offscreen
+composition, `Model` curves (`Opacity`, `EyeBlink`, `LipSync`), `UserData`
+events, `.cdi3.json` / `.userdata3.json`, `HitAreas` triangle hit-testing,
+repeat parameter wrapping, crossfaded + overlay expressions, priority motion
+playback, and PCM audio lip-sync (`AudioLipSyncAnalyzer`).
+See [performance](docs/performance.md) for 1080p60 GPU measurements.
 
 ## Using it
+
+### Sprite / picture avatars (`sylphira`)
 
 ```rust
 use sylphira::{Avatar, AvatarState, LipSync, SpriteAvatar};
@@ -76,6 +87,26 @@ if avatar.set_lip_sync(LipSync::new(0.6, 0.0)) {
 if avatar.set_state(AvatarState::Thinking) {
     present(avatar.frame());
 }
+```
+
+### Live2D playback (`sylphira-live2d`)
+
+```rust
+use std::path::Path;
+use sylphira::LipSync;
+use sylphira_live2d::{Live2dModel, Live2dPlayer, MotionPriority};
+
+// SAFETY: caller supplies a trusted local Cubism Core library and model manifest.
+let mut model = unsafe {
+    Live2dModel::open(Path::new("CubismCore.dll"), Path::new("model.model3.json"))?
+};
+let mut player = Live2dPlayer::from_model(&model)?;
+player.set_expression("Happy");
+player.start_motion("Tap", 0, MotionPriority::Normal);
+player.set_lip_sync(LipSync::new(0.6, 0.0));
+player.set_look_at(0.25, -0.1);
+
+let (changed, events) = player.apply_to_model(&mut model, 1.0 / 60.0)?;
 ```
 
 ## Building

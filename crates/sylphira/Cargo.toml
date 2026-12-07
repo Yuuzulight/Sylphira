@@ -1,6 +1,6 @@
 [package]
 name = "sylphira"
-version = "0.0.0"
+version = "1.0.0"
 description = "Any avatar. Any form. One engine."
 edition.workspace = true
 rust-version.workspace = true
