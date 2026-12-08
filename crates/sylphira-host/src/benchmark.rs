@@ -5,11 +5,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 use sylphira::LipSync;
-use sylphira_live2d::animation::Motion;
-use sylphira_live2d::gpu::GpuAvatar;
-use sylphira_live2d::{
-    Live2dModel, Live2dPlayer, MotionPriority, TrackingController, TrackingFrame,
-};
+use sylphira_live2d::gpu::{GpuAvatar, GpuOptions};
+use sylphira_live2d::{Live2dPlayer, MotionPriority, TrackingController, TrackingFrame};
 use wgpu::*;
 
 use crate::cli::HostOptions;
@@ -47,6 +44,9 @@ pub fn run_headless_benchmark(
     let (avatar, player) = (&mut player_and_avatar.0, &mut player_and_avatar.1);
 
     let mut tracking = TrackingController::new();
+    if let Some(vtube) = avatar.vtube_config() {
+        tracking.set_vtube_mappings(vtube.parameter_settings.clone());
+    }
     let dt = 1.0 / 60.0;
 
     for i in 0..WARMUP_FRAMES {
@@ -254,6 +254,9 @@ pub fn run_dump_sequence(opts: &HostOptions, dir: &Path) -> BoxResult<()> {
     player.reset();
     player.eye_blink.set_enabled(false);
     let mut tracking = TrackingController::new();
+    if let Some(vtube) = avatar.vtube_config() {
+        tracking.set_vtube_mappings(vtube.parameter_settings.clone());
+    }
     let turn = TrackingFrame {
         head_yaw: 26.0,
         head_pitch: 10.0,
@@ -296,24 +299,17 @@ fn load_headless_scene(
     device: &Device,
     queue: &Queue,
 ) -> BoxResult<(GpuAvatar, Live2dPlayer)> {
-    // SAFETY: Operator supplies trusted local Cubism Core library and model manifest.
-    let model = unsafe { Live2dModel::open(&opts.core_path, &opts.model_path)? };
-    let mut player = Live2dPlayer::from_model(&model)?;
-    if !opts.use_physics {
-        player.physics = None;
-    }
-    if !opts.use_breath {
-        player.breath.set_enabled(false);
-    }
-    if let Some(motion_path) = &opts.motion_path {
-        let clip = Motion::open(motion_path)?;
-        player.motion.add_clip("Custom", clip);
-        player.start_motion("Custom", 0, MotionPriority::Force);
-    }
-    if let Some(exp_name) = &opts.expression {
-        let _ = player.set_expression(exp_name);
-    }
-    let avatar = GpuAvatar::new(model, device, queue, opts.width, opts.height)?;
+    let (model, player) = crate::load_model_and_player(opts)?;
+    let avatar = GpuAvatar::new_with_options(
+        model,
+        device,
+        queue,
+        opts.width,
+        opts.height,
+        GpuOptions {
+            msaa_samples: opts.msaa_samples,
+        },
+    )?;
     Ok((avatar, player))
 }
 

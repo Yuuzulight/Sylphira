@@ -45,7 +45,11 @@ pub struct PoseController {
 
 impl PoseController {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(&read_bounded(path, 2 * 1024 * 1024)?)
+        Self::open_with_limit(path, 2 * 1024 * 1024)
+    }
+
+    pub(crate) fn open_with_limit(path: &Path, limit: u64) -> Result<Self> {
+        Self::parse(&read_bounded(path, limit)?)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {

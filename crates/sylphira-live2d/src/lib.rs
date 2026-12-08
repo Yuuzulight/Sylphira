@@ -10,6 +10,7 @@ pub mod pose;
 mod raster;
 mod scene;
 pub mod tracking;
+pub mod vtube;
 
 pub use audio::{AudioLipSyncAnalyzer, AudioLipSyncConfig};
 pub use playback::{
@@ -21,6 +22,10 @@ pub use tracking::{
     ChannelConfig, TrackingConfig, TrackingController, TrackingError, TrackingFrame,
     parse_ifacialmocap_packet, parse_json_packet, parse_vmc_packet,
 };
+pub use vtube::{
+    VtubeConfig, VtubeFileReferences, VtubeHotkey, VtubeHotkeyAction, VtubeParameterMapping,
+    VtubePhysicsSettings, resolve_vtube_asset,
+};
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -31,6 +36,46 @@ use serde::Deserialize;
 use sylphira::Frame;
 
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Configurable resource limits when loading a Live2D model and its assets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadLimits {
+    pub max_manifest_bytes: u64,
+    pub max_moc_bytes: u64,
+    pub max_textures: usize,
+    pub max_texture_bytes: usize,
+    pub max_animation_bytes: u64,
+}
+
+impl LoadLimits {
+    /// Standard limits supporting up to 32 textures and 1024 MiB decoded atlases.
+    pub const fn standard() -> Self {
+        Self {
+            max_manifest_bytes: 4 * 1024 * 1024,
+            max_moc_bytes: 128 * 1024 * 1024,
+            max_textures: 32,
+            max_texture_bytes: 1024 * 1024 * 1024,
+            max_animation_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    /// Elevated limits for extreme rigs with up to 64 textures and 2048 MiB decoded atlases.
+    pub const fn extreme() -> Self {
+        Self {
+            max_manifest_bytes: 8 * 1024 * 1024,
+            max_moc_bytes: 256 * 1024 * 1024,
+            max_textures: 64,
+            max_texture_bytes: 2048 * 1024 * 1024,
+            max_animation_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl Default for LoadLimits {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -273,6 +318,7 @@ impl ModelUserData {
 #[derive(Clone)]
 pub(crate) struct ModelMetadata {
     folder: PathBuf,
+    limits: LoadLimits,
     motions: BTreeMap<String, Vec<MotionInfo>>,
     expressions: Vec<ExpressionReference>,
     pose: Option<String>,
@@ -284,6 +330,14 @@ pub(crate) struct ModelMetadata {
 }
 
 impl ModelMetadata {
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub(crate) fn limits(&self) -> LoadLimits {
+        self.limits
+    }
+
     fn motion(&self, group: &str, index: usize) -> Result<Option<animation::Motion>> {
         let Some(motion) = self
             .motions
@@ -293,8 +347,13 @@ impl ModelMetadata {
             return Ok(None);
         };
         let path = model_asset(&self.folder, &motion.file)?;
-        animation::Motion::open_with_fades(&path, motion.fade_in_time, motion.fade_out_time)
-            .map(Some)
+        animation::Motion::open_with_fades_and_limit(
+            &path,
+            motion.fade_in_time,
+            motion.fade_out_time,
+            self.limits.max_animation_bytes,
+        )
+        .map(Some)
     }
 
     fn idle_motion(&self) -> Result<Option<animation::Motion>> {
@@ -329,7 +388,7 @@ impl ModelMetadata {
             return Ok(None);
         };
         let path = model_asset(&self.folder, &expression.file)?;
-        animation::Expression::open(&path).map(Some)
+        animation::Expression::open_with_limit(&path, self.limits.max_animation_bytes).map(Some)
     }
 
     fn expression_names(&self) -> Vec<&str> {
@@ -343,9 +402,10 @@ impl ModelMetadata {
         self.physics
             .as_deref()
             .map(|path| {
-                physics::Physics::open(
+                physics::Physics::open_with_limit(
                     &model_asset(&self.folder, path)?,
                     &core_model.parameter_ranges(),
+                    self.limits.max_animation_bytes,
                 )
             })
             .transpose()
@@ -354,21 +414,36 @@ impl ModelMetadata {
     fn pose_controller(&self) -> Result<Option<pose::PoseController>> {
         self.pose
             .as_deref()
-            .map(|path| pose::PoseController::open(&model_asset(&self.folder, path)?))
+            .map(|path| {
+                pose::PoseController::open_with_limit(
+                    &model_asset(&self.folder, path)?,
+                    self.limits.max_manifest_bytes,
+                )
+            })
             .transpose()
     }
 
     fn display_info(&self) -> Result<Option<DisplayInfo>> {
         self.display_info
             .as_deref()
-            .map(|path| DisplayInfo::open(&model_asset(&self.folder, path)?))
+            .map(|path| {
+                DisplayInfo::parse(&read_bounded(
+                    &model_asset(&self.folder, path)?,
+                    self.limits.max_manifest_bytes,
+                )?)
+            })
             .transpose()
     }
 
     fn user_data(&self) -> Result<Option<ModelUserData>> {
         self.user_data
             .as_deref()
-            .map(|path| ModelUserData::open(&model_asset(&self.folder, path)?))
+            .map(|path| {
+                ModelUserData::parse(&read_bounded(
+                    &model_asset(&self.folder, path)?,
+                    self.limits.max_manifest_bytes,
+                )?)
+            })
             .transpose()
     }
 
@@ -439,32 +514,55 @@ pub struct Live2dModel {
     model: core::Model,
     textures: Vec<raster::Texture>,
     metadata: ModelMetadata,
+    vtube_config: Option<VtubeConfig>,
 }
 
 impl Live2dModel {
     /// Opens a model3.json (Cubism 3 through 5.3+, including extended
-    /// blending and offscreen composition when supported by the supplied Core).
+    /// blending and offscreen composition when supported by the supplied Core)
+    /// using [`LoadLimits::default()`].
     ///
     /// # Safety
     /// Use a trusted Cubism Core binary and trusted model assets. Core executes
     /// native code and parses the MOC3 in-process, even for consistency checks.
     pub unsafe fn open(core_path: &Path, manifest_path: &Path) -> Result<Self> {
+        // SAFETY: forwarded directly to open_with_limits under the same contract.
+        unsafe { Self::open_with_limits(core_path, manifest_path, LoadLimits::default()) }
+    }
+
+    /// Opens a model3.json using caller-supplied [`LoadLimits`].
+    ///
+    /// # Safety
+    /// Use a trusted Cubism Core binary and trusted model assets. Core executes
+    /// native code and parses the MOC3 in-process, even for consistency checks.
+    pub unsafe fn open_with_limits(
+        core_path: &Path,
+        manifest_path: &Path,
+        limits: LoadLimits,
+    ) -> Result<Self> {
+        if limits.max_textures < 1 {
+            return Err(Error::Invalid(
+                "LoadLimits::max_textures must be at least 1",
+            ));
+        }
         let manifest_path = manifest_path.canonicalize()?;
         let root = manifest_path
             .parent()
             .ok_or(Error::Invalid("missing model directory"))?;
-        let bytes = read_bounded(&manifest_path, MAX_METADATA_BYTES)?;
+        let bytes = read_bounded(&manifest_path, limits.max_manifest_bytes)?;
         let manifest: Manifest = animation::parse_json(&bytes)?;
-        if manifest.version != 3 || !(1..=16).contains(&manifest.file_references.textures.len()) {
+        if manifest.version != 3
+            || !(1..=limits.max_textures).contains(&manifest.file_references.textures.len())
+        {
             return Err(Error::Invalid(
-                "expected a version 3 model with 1 to 16 textures",
+                "expected a version 3 model within configured texture count limits",
             ));
         }
         let path = model_asset(root, &manifest.file_references.moc)?;
-        let moc = read_bounded(&path, 64 * 1024 * 1024)?;
+        let moc = read_bounded(&path, limits.max_moc_bytes)?;
         // SAFETY: the caller supplied a trusted Core and model.
         let model = unsafe { core::Model::open(core_path, &moc)? };
-        let mut remaining = 384 * 1024 * 1024;
+        let mut remaining = limits.max_texture_bytes;
         let mut textures = Vec::new();
         for relative in &manifest.file_references.textures {
             let path = model_asset(root, relative)?;
@@ -472,11 +570,19 @@ impl Live2dModel {
             remaining -= texture.byte_len();
             textures.push(texture);
         }
+        let model_filename = manifest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let vtube_config = VtubeConfig::discover_for_model(root, model_filename)
+            .ok()
+            .flatten();
         Ok(Self {
             model,
             textures,
             metadata: ModelMetadata {
                 folder: root.to_owned(),
+                limits,
                 motions: manifest.file_references.motions,
                 expressions: manifest.file_references.expressions,
                 pose: manifest.file_references.pose,
@@ -486,7 +592,29 @@ impl Live2dModel {
                 groups: manifest.groups,
                 hit_areas: manifest.hit_areas,
             },
+            vtube_config,
         })
+    }
+
+    /// Returns the discovered or explicitly loaded VTube Studio config, if any.
+    pub fn vtube_config(&self) -> Option<&VtubeConfig> {
+        self.vtube_config.as_ref()
+    }
+
+    /// Sets or clears the VTube Studio configuration associated with this model.
+    pub fn set_vtube_config(&mut self, config: impl Into<Option<VtubeConfig>>) {
+        self.vtube_config = config.into();
+    }
+
+    /// Reads and parses a `.vtube.json` file from `path` and stores it on this model.
+    pub fn load_vtube_config(&mut self, path: &Path) -> Result<&VtubeConfig> {
+        let bytes = read_bounded(path, self.metadata.limits.max_manifest_bytes)?;
+        let config = VtubeConfig::parse(&bytes)?;
+        self.vtube_config = Some(config);
+        Ok(self
+            .vtube_config
+            .as_ref()
+            .expect("vtube_config was just set"))
     }
 
     /// Loads a motion from the model's manifest by group and zero-based index.
@@ -849,5 +977,81 @@ mod tests {
         let (cx, cy) = frame_to_canvas(&canvas, 500.0, 500.0, 1000, 1000).unwrap();
         assert!((cx - 1000.0).abs() < 1e-4);
         assert!((cy - 500.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn load_limits_presets_and_validation() {
+        let std_limits = LoadLimits::default();
+        assert_eq!(std_limits.max_manifest_bytes, 4 * 1024 * 1024);
+        assert_eq!(std_limits.max_moc_bytes, 128 * 1024 * 1024);
+        assert_eq!(std_limits.max_textures, 32);
+        assert_eq!(std_limits.max_texture_bytes, 1024 * 1024 * 1024);
+        assert_eq!(std_limits.max_animation_bytes, 16 * 1024 * 1024);
+
+        let extreme = LoadLimits::extreme();
+        assert_eq!(extreme.max_manifest_bytes, 8 * 1024 * 1024);
+        assert_eq!(extreme.max_moc_bytes, 256 * 1024 * 1024);
+        assert_eq!(extreme.max_textures, 64);
+        assert_eq!(extreme.max_texture_bytes, 2048 * 1024 * 1024);
+        assert_eq!(extreme.max_animation_bytes, 32 * 1024 * 1024);
+
+        let mut bad = std_limits;
+        bad.max_textures = 0;
+        let res = unsafe {
+            Live2dModel::open_with_limits(
+                Path::new("nonexistent.dll"),
+                Path::new("nonexistent.model3.json"),
+                bad,
+            )
+        };
+        assert!(matches!(res, Err(Error::Invalid(_))));
+
+        // Verify LoadLimits manifest/texture-count enforcement against a synthetic manifest.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sylphira-limits-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("test.model3.json");
+        let manifest_json = br#"{"Version":3,"FileReferences":{"Moc":"missing.moc3","Textures":["a.png","b.png","c.png"]}}"#;
+        fs::write(&manifest_path, manifest_json).unwrap();
+
+        let tight_manifest = LoadLimits {
+            max_manifest_bytes: 16,
+            ..LoadLimits::default()
+        };
+        let err_manifest = unsafe {
+            Live2dModel::open_with_limits(
+                Path::new("nonexistent.dll"),
+                &manifest_path,
+                tight_manifest,
+            )
+        };
+        assert!(matches!(err_manifest, Err(Error::Invalid(_))));
+
+        let tight_tex = LoadLimits {
+            max_textures: 2,
+            ..LoadLimits::default()
+        };
+        let err_tex = unsafe {
+            Live2dModel::open_with_limits(Path::new("nonexistent.dll"), &manifest_path, tight_tex)
+        };
+        assert!(matches!(err_tex, Err(Error::Invalid(_))));
+
+        let loose_tex = LoadLimits {
+            max_textures: 3,
+            ..LoadLimits::default()
+        };
+        let past_tex_check = unsafe {
+            Live2dModel::open_with_limits(Path::new("nonexistent.dll"), &manifest_path, loose_tex)
+        };
+        // With 3 textures allowed, validation advances to resolving missing.moc3 (Io NotFound).
+        assert!(matches!(past_tex_check, Err(Error::Io(_))));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

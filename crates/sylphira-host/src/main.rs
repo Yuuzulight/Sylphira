@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable, bytes_of};
 use sylphira_live2d::animation::Motion;
-use sylphira_live2d::gpu::{GpuAvatar, OUTPUT_FORMAT};
+use sylphira_live2d::gpu::{GpuAvatar, GpuOptions, OUTPUT_FORMAT};
 use sylphira_live2d::physics::Physics;
-use sylphira_live2d::{Live2dModel, Live2dPlayer, MotionPriority, TrackingController};
+use sylphira_live2d::{Live2dModel, Live2dPlayer, LoadLimits, MotionPriority, TrackingController};
 use wgpu::*;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -54,9 +54,29 @@ fn main() -> AppResult<()> {
     }
 }
 
-fn run_windowed(opts: HostOptions) -> AppResult<()> {
+pub(crate) fn resolve_load_limits(opts: &HostOptions) -> LoadLimits {
+    let mut limits = if opts.extreme_limits {
+        LoadLimits::extreme()
+    } else {
+        LoadLimits::default()
+    };
+    if let Some(max_textures) = opts.max_textures {
+        limits.max_textures = max_textures;
+    }
+    if let Some(max_mb) = opts.max_texture_mb {
+        limits.max_texture_bytes = max_mb.saturating_mul(1024 * 1024);
+    }
+    limits
+}
+
+pub(crate) fn load_model_and_player(opts: &HostOptions) -> AppResult<(Live2dModel, Live2dPlayer)> {
+    let limits = resolve_load_limits(opts);
     // SAFETY: The operator passes a trusted local Cubism Core library and model manifest.
-    let model = unsafe { Live2dModel::open(&opts.core_path, &opts.model_path)? };
+    let mut model =
+        unsafe { Live2dModel::open_with_limits(&opts.core_path, &opts.model_path, limits)? };
+    if let Some(vtube_path) = &opts.vtube_config {
+        model.load_vtube_config(vtube_path)?;
+    }
     let mut player = Live2dPlayer::from_model(&model)?;
     if !opts.use_physics {
         player.physics = None;
@@ -74,6 +94,11 @@ fn run_windowed(opts: HostOptions) -> AppResult<()> {
     {
         return Err(format!("expression '{exp_name}' was not found in model").into());
     }
+    Ok((model, player))
+}
+
+fn run_windowed(opts: HostOptions) -> AppResult<()> {
+    let (model, player) = load_model_and_player(&opts)?;
     let udp = UdpTrackingReceiver::bind(
         opts.bind_addr,
         opts.vmc_udp,
@@ -340,7 +365,20 @@ impl WindowState {
         config.alpha_mode = select_alpha_mode(&caps.alpha_modes, opts.transparent);
         config.present_mode = PresentMode::Fifo;
 
-        let avatar = GpuAvatar::new(model, &device, &queue, config.width, config.height)?;
+        let avatar = GpuAvatar::new_with_options(
+            model,
+            &device,
+            &queue,
+            config.width,
+            config.height,
+            GpuOptions {
+                msaa_samples: opts.msaa_samples,
+            },
+        )?;
+        let mut tracking = TrackingController::new();
+        if let Some(vtube) = avatar.vtube_config() {
+            tracking.set_vtube_mappings(vtube.parameter_settings.clone());
+        }
         surface.configure(&device, &config);
         let compositor = Compositor::new(
             &device,
@@ -374,7 +412,7 @@ impl WindowState {
             compositor,
             player,
             saved_physics: None,
-            tracking: TrackingController::new(),
+            tracking,
             udp,
             motion_slots,
             expression_names,

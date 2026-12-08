@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Compatibility Polish (`sylphira-live2d`, `sylphira-host`)
+
+- **Backface culling (`csmIsDoubleSided`)**: Added `DOUBLE_SIDED_FLAG` /
+  `Mesh::is_double_sided()` and matching CPU rasterizer + GPU (`FrontFace::Ccw`
+  + `Face::Back`) culling for single-sided meshes across color and mask passes.
+- **VTube Studio `.vtube.json` compatibility**: Added `vtube` module
+  (`VtubeConfig`, `VtubeHotkey`, `VtubeHotkeyAction`, `VtubeParameterMapping`,
+  `VtubePhysicsSettings`, safe bounded `resolve_vtube_asset`), auto-discovery on
+  `Live2dModel`, physics strength & deterministic wind modulation (`Physics`),
+  remapped inputs in `TrackingController`, hotkey/idle playback in
+  `Live2dPlayer`, and `--vtube-config` in `sylphira-host`.
+- **Configurable `LoadLimits`**: Added `LoadLimits::default()` (4 MiB manifest,
+  128 MiB MOC3, 32 textures, 1024 MiB decoded atlases, 16 MiB animations),
+  `LoadLimits::extreme()` (8 MiB / 256 MiB / 64 / 2048 MiB / 32 MiB),
+  `Live2dModel::open_with_limits`, and `--extreme-limits`, `--max-textures`,
+  `--max-texture-mb` in `sylphira-host`.
+- **Optional 4× MSAA & blend audit**: Added `GpuOptions { msaa_samples }`
+  (`1` or `4`), `GpuAvatar::new_with_options`, `Renderer::new_with_options`,
+  `--msaa <1|4>` in `sylphira-host`, and edge-case clamping/divide-by-zero
+  hardening across all 18 blend modes in `raster.rs` and `live2d.wgsl`.
+
 ## [1.0.0] - 2026-12-08
 
 ### Core Engine (`sylphira`, `sylphira-ffi`)

@@ -50,23 +50,27 @@ cargo run --release -p sylphira-host -- CORE MODEL.model3.json --follow-cursor
 
 # Headless 1080p60 GPU benchmark and 7-stage visual pose sequence dump
 cargo run --release -p sylphira-host -- CORE MODEL.model3.json \
-  --headless-benchmark 600 --size 1920x1080 --out-json bench.json
+  --headless-benchmark 600 --size 1920x1080 --msaa 4 --out-json bench.json
 cargo run --release -p sylphira-host -- CORE MODEL.model3.json \
-  --dump-sequence out_dir --size 1280x720
+  --dump-sequence out_dir --size 1280x720 --vtube-config model.vtube.json
 ```
 
 In windowed mode, `Space` pauses/resumes, `R` resets playback, `Enter` plays
 the `--trigger-motion` group, `E` toggles `--expression`, and `Escape` exits.
 For chroma-key capture instead of window transparency, pass
-`--chroma-key 0,255,0`.
+`--chroma-key 0,255,0`. Pass `--extreme-limits` (or `--max-textures N` /
+`--max-texture-mb N`) for large rigs, `--msaa 4` for 4× GPU antialiasing, and
+`--vtube-config FILE` to override auto-discovered `.vtube.json` settings.
 
 The lower-level `sylphira-live2d` examples (`viewer`, `render_gpu`, `render`)
 remain available for direct crate testing. Sylphira supports Cubism 3 through 5
-(up to MOC3 v5.3), all 18 Cubism 5 color blend modes, nested offscreen
-composition, `Model` curves (`Opacity`, `EyeBlink`, `LipSync`), `UserData`
-events, `.cdi3.json` / `.userdata3.json`, `HitAreas` triangle hit-testing,
-repeat parameter wrapping, crossfaded + overlay expressions, priority motion
-playback, and PCM audio lip-sync (`AudioLipSyncAnalyzer`).
+(up to MOC3 v5.3), backface culling (`csmIsDoubleSided`), all 18 Cubism 5
+color blend modes, nested offscreen composition, optional 4× MSAA (`GpuOptions`),
+configurable `LoadLimits`, `.vtube.json` parameter/physics/hotkey compatibility,
+`Model` curves (`Opacity`, `EyeBlink`, `LipSync`), `UserData` events, `.cdi3.json`
+/ `.userdata3.json`, `HitAreas` triangle hit-testing, repeat parameter wrapping,
+crossfaded + overlay expressions, priority motion playback, and PCM audio
+lip-sync (`AudioLipSyncAnalyzer`).
 See [performance](docs/performance.md) for 1080p60 GPU measurements.
 
 ## Using it

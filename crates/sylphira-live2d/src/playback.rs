@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use crate::animation::{
 };
 use crate::physics::{ParameterRange, Physics};
 use crate::pose::PoseController;
-use crate::{Error, Live2dModel, Result};
+use crate::vtube::{VtubeConfig, VtubeHotkey, VtubeHotkeyAction, resolve_vtube_asset};
+use crate::{Error, Live2dModel, LoadLimits, Result};
 
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
@@ -1519,6 +1521,13 @@ impl TrackingInputs {
     }
 }
 
+#[derive(Clone)]
+enum VtubeHotkeyTarget {
+    Expression(String),
+    Motion { group: String, index: usize },
+    RemoveAllExpressions,
+}
+
 /// Full 10-step clean-room Cubism frame evaluator combining motion, expression,
 /// blink, breathing, look-at, tracking, lip-sync, physics, and pose groups.
 pub struct Live2dPlayer {
@@ -1538,6 +1547,8 @@ pub struct Live2dPlayer {
     retained_tracking: ParameterPose,
     tracking_weight: f32,
     tracking_smoothing: f32,
+    vtube_hotkeys: Vec<VtubeHotkey>,
+    vtube_hotkey_bindings: Vec<Option<VtubeHotkeyTarget>>,
 }
 
 impl Live2dPlayer {
@@ -1573,7 +1584,7 @@ impl Live2dPlayer {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        Ok(Self::from_parts(
+        let mut player = Self::from_parts(
             model.default_model_pose(),
             model.parameter_ranges(),
             motions,
@@ -1582,7 +1593,11 @@ impl Live2dPlayer {
             model.pose_controller()?,
             eye_blink_ids,
             lip_sync_ids,
-        ))
+        );
+        if let Some(config) = model.vtube_config() {
+            player.apply_vtube_config(model, config)?;
+        }
+        Ok(player)
     }
 
     /// Loads all playback assets from a [`crate::gpu::GpuAvatar`] in one call.
@@ -1617,7 +1632,7 @@ impl Live2dPlayer {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        Ok(Self::from_parts(
+        let mut player = Self::from_parts(
             avatar.default_model_pose(),
             avatar.parameter_ranges(),
             motions,
@@ -1626,7 +1641,15 @@ impl Live2dPlayer {
             avatar.pose_controller()?,
             eye_blink_ids,
             lip_sync_ids,
-        ))
+        );
+        if let Some(config) = avatar.vtube_config() {
+            player.apply_vtube_config_in_folder(
+                avatar.metadata().folder(),
+                avatar.metadata().limits(),
+                config,
+            )?;
+        }
+        Ok(player)
     }
 
     /// Constructs a standalone pure-Rust player without requiring Cubism Core.
@@ -1658,6 +1681,161 @@ impl Live2dPlayer {
             retained_tracking: ParameterPose::new(),
             tracking_weight: 0.0,
             tracking_smoothing: 0.12,
+            vtube_hotkeys: Vec::new(),
+            vtube_hotkey_bindings: Vec::new(),
+        }
+    }
+
+    /// Applies VTube Studio `.vtube.json` physics settings, fallback idle
+    /// animation, and hotkey assets relative to `model`'s folder.
+    pub fn apply_vtube_config(&mut self, model: &Live2dModel, config: &VtubeConfig) -> Result<()> {
+        self.apply_vtube_config_in_folder(model.metadata.folder(), model.metadata.limits(), config)
+    }
+
+    pub(crate) fn apply_vtube_config_in_folder(
+        &mut self,
+        folder: &Path,
+        limits: LoadLimits,
+        config: &VtubeConfig,
+    ) -> Result<()> {
+        if !config.physics_settings.use_physics {
+            self.physics = None;
+        } else if let Some(physics) = &mut self.physics {
+            physics.set_strength(config.physics_settings.physics_strength_scale());
+            physics.set_wind_strength(config.physics_settings.wind_strength_normalized());
+        }
+
+        let has_idle = self
+            .motion
+            .motion_groups()
+            .into_iter()
+            .any(|g| g.eq_ignore_ascii_case("idle"));
+        if !has_idle
+            && !config.file_references.idle_animation.trim().is_empty()
+            && let Some(path) = resolve_vtube_asset(folder, &config.file_references.idle_animation)?
+            && let Ok(clip) =
+                Motion::open_with_fades_and_limit(&path, None, None, limits.max_animation_bytes)
+        {
+            self.motion.add_clip("Idle", clip);
+        }
+
+        self.vtube_hotkeys = config.hotkeys.clone();
+        self.vtube_hotkey_bindings.clear();
+        self.vtube_hotkey_bindings.reserve(self.vtube_hotkeys.len());
+
+        for (idx, hk) in self.vtube_hotkeys.iter().enumerate() {
+            if !hk.is_active {
+                self.vtube_hotkey_bindings.push(None);
+                continue;
+            }
+            let target = match &hk.action {
+                VtubeHotkeyAction::RemoveAllExpressions => {
+                    Some(VtubeHotkeyTarget::RemoveAllExpressions)
+                }
+                VtubeHotkeyAction::ToggleExpression => {
+                    if let Some(path) = resolve_vtube_asset(folder, &hk.file)? {
+                        let fade = (hk.fade_seconds_amount.is_finite()
+                            && hk.fade_seconds_amount > 0.0)
+                            .then_some(hk.fade_seconds_amount);
+                        if let Ok(exp) = Expression::open_with_fades_and_limit(
+                            &path,
+                            fade,
+                            fade,
+                            limits.max_animation_bytes,
+                        ) {
+                            let stem = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.strip_suffix(".exp3").unwrap_or(s))
+                                .unwrap_or("");
+                            let key = if !stem.is_empty() && self.expression.has_expression(stem) {
+                                stem.to_owned()
+                            } else if !hk.name.is_empty()
+                                && !self.expression.has_expression(&hk.name)
+                            {
+                                self.expression.add_expression(hk.name.clone(), exp);
+                                hk.name.clone()
+                            } else if !stem.is_empty() && !self.expression.has_expression(stem) {
+                                self.expression.add_expression(stem.to_owned(), exp);
+                                stem.to_owned()
+                            } else {
+                                let fallback = format!("__vtube_hk_{idx}");
+                                self.expression.add_expression(fallback.clone(), exp);
+                                fallback
+                            };
+                            Some(VtubeHotkeyTarget::Expression(key))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                VtubeHotkeyAction::TriggerAnimation => {
+                    if let Some(path) = resolve_vtube_asset(folder, &hk.file)? {
+                        let fade = (hk.fade_seconds_amount.is_finite()
+                            && hk.fade_seconds_amount > 0.0)
+                            .then_some(hk.fade_seconds_amount);
+                        if let Ok(clip) = Motion::open_with_fades_and_limit(
+                            &path,
+                            fade,
+                            fade,
+                            limits.max_animation_bytes,
+                        ) {
+                            let group = "VtubeHotkeys".to_owned();
+                            let index = self.motion.motion_count(&group);
+                            self.motion.add_clip(group.clone(), clip);
+                            Some(VtubeHotkeyTarget::Motion { group, index })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                VtubeHotkeyAction::Other(_) => None,
+            };
+            self.vtube_hotkey_bindings.push(target);
+        }
+        Ok(())
+    }
+
+    /// Returns the loaded VTube Studio hotkey entries, if any.
+    pub fn vtube_hotkeys(&self) -> &[VtubeHotkey] {
+        &self.vtube_hotkeys
+    }
+
+    /// Triggers a VTube Studio hotkey by `HotkeyID` or `Name`.
+    pub fn trigger_vtube_hotkey(&mut self, name_or_id: &str) -> bool {
+        if name_or_id.is_empty() {
+            return false;
+        }
+        let idx = self
+            .vtube_hotkeys
+            .iter()
+            .position(|hk| hk.is_active && !hk.hotkey_id.is_empty() && hk.hotkey_id == name_or_id)
+            .or_else(|| {
+                self.vtube_hotkeys
+                    .iter()
+                    .position(|hk| hk.is_active && !hk.name.is_empty() && hk.name == name_or_id)
+            });
+        let Some(idx) = idx else {
+            return false;
+        };
+        match self.vtube_hotkey_bindings.get(idx).and_then(|t| t.as_ref()) {
+            Some(VtubeHotkeyTarget::Expression(name)) => {
+                self.expression.toggle_overlay(name).is_some()
+            }
+            Some(VtubeHotkeyTarget::Motion { group, index }) => {
+                self.motion
+                    .start_motion(group, *index, MotionPriority::Force)
+            }
+            Some(VtubeHotkeyTarget::RemoveAllExpressions) => {
+                self.expression.clear_expression();
+                self.expression.clear_overlays();
+                true
+            }
+            None => false,
         }
     }
 
@@ -2830,5 +3008,118 @@ mod tests {
 
         avatar.resize(8, 8).unwrap();
         assert_eq!((avatar.frame().width, avatar.frame().height), (8, 8));
+    }
+
+    #[test]
+    fn vtube_config_loads_idle_hotkeys_and_physics_without_failing_on_missing_files() {
+        use crate::vtube::{VtubeConfig, VtubeFileReferences, VtubePhysicsSettings};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sylphira-playback-vtube-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("motions")).unwrap();
+        std::fs::create_dir_all(dir.join("expressions")).unwrap();
+        std::fs::write(
+            dir.join("motions").join("idle.motion3.json"),
+            br#"{"Version":3,"Meta":{"Duration":1.0,"Loop":true},"Curves":[{"Target":"Parameter","Id":"ParamAngleX","Segments":[0,0,0,1,10]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("motions").join("wave.motion3.json"),
+            br#"{"Version":3,"Meta":{"Duration":1.0,"Loop":false},"Curves":[{"Target":"Parameter","Id":"ParamAngleX","Segments":[0,0,0,1,20]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("expressions").join("blush.exp3.json"),
+            br#"{"FadeInTime":0,"FadeOutTime":0,"Parameters":[{"Id":"ParamCheek","Value":1.0,"Blend":"Overwrite"}]}"#,
+        )
+        .unwrap();
+
+        let ranges = BTreeMap::from([(
+            "ParamAngleX".to_owned(),
+            ParameterRange {
+                minimum: -30.0,
+                default: 0.0,
+                maximum: 30.0,
+            },
+        )]);
+        let defaults = ModelPose {
+            parameters: BTreeMap::from([("ParamAngleX".into(), 0.0), ("ParamCheek".into(), 0.0)]),
+            ..ModelPose::default()
+        };
+        let mut player = Live2dPlayer::from_parts(
+            defaults,
+            ranges,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        let cfg = VtubeConfig {
+            file_references: VtubeFileReferences {
+                idle_animation: "idle.motion3.json".into(),
+                ..Default::default()
+            },
+            physics_settings: VtubePhysicsSettings {
+                use_physics: false,
+                ..Default::default()
+            },
+            hotkeys: vec![
+                VtubeHotkey {
+                    hotkey_id: "hk_blush".into(),
+                    name: "Blush".into(),
+                    action: VtubeHotkeyAction::ToggleExpression,
+                    file: "blush.exp3.json".into(),
+                    ..Default::default()
+                },
+                VtubeHotkey {
+                    hotkey_id: "hk_wave".into(),
+                    name: "Wave".into(),
+                    action: VtubeHotkeyAction::TriggerAnimation,
+                    file: "wave.motion3.json".into(),
+                    ..Default::default()
+                },
+                VtubeHotkey {
+                    hotkey_id: "hk_missing".into(),
+                    name: "Missing".into(),
+                    action: VtubeHotkeyAction::ToggleExpression,
+                    file: "does_not_exist.exp3.json".into(),
+                    ..Default::default()
+                },
+                VtubeHotkey {
+                    hotkey_id: "hk_clear".into(),
+                    name: "Clear".into(),
+                    action: VtubeHotkeyAction::RemoveAllExpressions,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        player
+            .apply_vtube_config_in_folder(&dir, LoadLimits::default(), &cfg)
+            .unwrap();
+        assert_eq!(player.motion.motion_count("Idle"), 1);
+        assert_eq!(player.vtube_hotkeys().len(), 4);
+        assert!(player.trigger_vtube_hotkey("Blush"));
+        assert!(!player.expression.active_overlays().is_empty());
+        assert!(player.trigger_vtube_hotkey("hk_clear"));
+        assert!(player.expression.active_overlays().is_empty());
+        assert!(player.trigger_vtube_hotkey("hk_wave"));
+        assert_eq!(
+            player.motion.active_motion().map(|(g, _, _)| g),
+            Some("VtubeHotkeys")
+        );
+        assert!(!player.trigger_vtube_hotkey("hk_missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

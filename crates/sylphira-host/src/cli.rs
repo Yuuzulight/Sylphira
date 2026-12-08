@@ -30,9 +30,14 @@ pub struct HostOptions {
     pub motion_path: Option<PathBuf>,
     pub trigger_motion: Option<String>,
     pub expression: Option<String>,
+    pub vtube_config: Option<PathBuf>,
     pub use_physics: bool,
     pub use_breath: bool,
     pub follow_cursor: bool,
+    pub extreme_limits: bool,
+    pub max_textures: Option<usize>,
+    pub max_texture_mb: Option<usize>,
+    pub msaa_samples: u32,
     pub vmc_udp: Option<u16>,
     pub ifacialmocap_udp: Option<u16>,
     pub json_udp: Option<u16>,
@@ -61,6 +66,7 @@ Tracking & Animation:
   --motion FILE              Load a custom .motion3.json file as idle/primary
   --trigger-motion GROUP     Motion group triggered on Enter or hit-test fallback
   --expression NAME          Activate named expression from model manifest
+  --vtube-config FILE        Load explicit VTube Studio .vtube.json configuration
   --no-physics               Disable physics simulation
   --no-breath                Disable procedural breathing
   --follow-cursor            Drive look-at gaze/head follow from window cursor
@@ -68,6 +74,12 @@ Tracking & Animation:
   --ifacialmocap-udp PORT    Listen for iFacialMocap UDP packets on PORT
   --json-udp PORT            Listen for JSON tracking UDP packets on PORT
   --bind ADDR                Bind address for UDP listeners (default 127.0.0.1)
+
+Model Limits & Rendering:
+  --extreme-limits           Use elevated LoadLimits::extreme() asset caps
+  --max-textures N           Override maximum atlas count (>= 1)
+  --max-texture-mb N         Override decoded atlas memory cap in MiB (>= 1)
+  --msaa <1|4>               GPU MSAA sample count (default 1)
 
 Headless Qualification & Benchmarks:
   --headless-benchmark N     Run N headless GPU frames and report p50/p95/p99/RSS
@@ -104,9 +116,14 @@ where
     let mut motion_path: Option<PathBuf> = None;
     let mut trigger_motion: Option<String> = None;
     let mut expression: Option<String> = None;
+    let mut vtube_config: Option<PathBuf> = None;
     let mut use_physics = true;
     let mut use_breath = true;
     let mut follow_cursor = false;
+    let mut extreme_limits = false;
+    let mut max_textures: Option<usize> = None;
+    let mut max_texture_mb: Option<usize> = None;
+    let mut msaa_samples: u32 = 1;
     let mut vmc_udp: Option<u16> = None;
     let mut ifacialmocap_udp: Option<u16> = None;
     let mut json_udp: Option<u16> = None;
@@ -127,6 +144,7 @@ where
             "--no-physics" => use_physics = false,
             "--no-breath" => use_breath = false,
             "--follow-cursor" => follow_cursor = true,
+            "--extreme-limits" => extreme_limits = true,
             "--size" => {
                 let val = next_str(&mut iter, "--size")?;
                 let (w, h) = parse_size(&val)?;
@@ -149,6 +167,43 @@ where
             }
             "--expression" => {
                 expression = Some(next_str(&mut iter, "--expression")?);
+            }
+            "--vtube-config" => {
+                let val = next_os(&mut iter, "--vtube-config")?;
+                vtube_config = Some(PathBuf::from(val));
+            }
+            "--max-textures" => {
+                let val = next_str(&mut iter, "--max-textures")?;
+                let count = val
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-textures count '{val}'"))?;
+                if count == 0 {
+                    return Err("--max-textures must be at least 1".to_owned());
+                }
+                max_textures = Some(count);
+            }
+            "--max-texture-mb" => {
+                let val = next_str(&mut iter, "--max-texture-mb")?;
+                let mb = val
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-texture-mb value '{val}'"))?;
+                if mb == 0 {
+                    return Err("--max-texture-mb must be at least 1".to_owned());
+                }
+                max_texture_mb = Some(mb);
+            }
+            "--msaa" => {
+                let val = next_str(&mut iter, "--msaa")?;
+                let samples = val
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --msaa value '{val}', expected 1 or 4"))?;
+                if samples != 1 && samples != 4 {
+                    return Err("--msaa must be 1 or 4".to_owned());
+                }
+                msaa_samples = samples;
             }
             "--vmc-udp" => {
                 let val = next_str(&mut iter, "--vmc-udp")?;
@@ -223,9 +278,14 @@ where
         motion_path,
         trigger_motion,
         expression,
+        vtube_config,
         use_physics,
         use_breath,
         follow_cursor,
+        extreme_limits,
+        max_textures,
+        max_texture_mb,
+        msaa_samples,
         vmc_udp,
         ifacialmocap_udp,
         json_udp,
@@ -318,6 +378,8 @@ pub fn select_alpha_mode(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn os(items: &[&str]) -> Vec<OsString> {
@@ -401,9 +463,14 @@ mod tests {
                 motion_path: None,
                 trigger_motion: None,
                 expression: None,
+                vtube_config: None,
                 use_physics: true,
                 use_breath: true,
                 follow_cursor: false,
+                extreme_limits: false,
+                max_textures: None,
+                max_texture_mb: None,
+                msaa_samples: 1,
                 vmc_udp: None,
                 ifacialmocap_udp: None,
                 json_udp: None,
@@ -469,6 +536,43 @@ mod tests {
         );
         assert!(parse_args(os(&["Core.dll", "Model.model3.json", "--vmc-udp", "0",])).is_err());
         assert_eq!(parse_args(os(&["--help"])), Ok(ParseOutcome::Help));
+
+        let extreme = parse_args(os(&[
+            "Core.dll",
+            "Model.model3.json",
+            "--vtube-config",
+            "model.vtube.json",
+            "--extreme-limits",
+            "--max-textures",
+            "48",
+            "--max-texture-mb",
+            "1536",
+            "--msaa",
+            "4",
+        ]))
+        .unwrap();
+        let ParseOutcome::Run(ext_opts) = extreme else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(
+            ext_opts.vtube_config.as_deref(),
+            Some(Path::new("model.vtube.json"))
+        );
+        assert!(ext_opts.extreme_limits);
+        assert_eq!(ext_opts.max_textures, Some(48));
+        assert_eq!(ext_opts.max_texture_mb, Some(1536));
+        assert_eq!(ext_opts.msaa_samples, 4);
+
+        assert!(parse_args(os(&["Core.dll", "Model.model3.json", "--msaa", "2"])).is_err());
+        assert!(
+            parse_args(os(&[
+                "Core.dll",
+                "Model.model3.json",
+                "--max-textures",
+                "0"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

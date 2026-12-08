@@ -1,5 +1,6 @@
 use crate::{Error, Result};
 
+pub(crate) const DOUBLE_SIDED_FLAG: u8 = 1 << 2;
 pub(crate) const INVERTED_MASK_FLAG: u8 = 1 << 3;
 
 #[repr(C)]
@@ -112,6 +113,12 @@ pub(crate) struct Mesh<'a> {
     pub screen: [f32; 4],
     pub blend: ColorBlendMode,
     pub parent_part: Option<usize>,
+}
+
+impl Mesh<'_> {
+    pub fn is_double_sided(&self) -> bool {
+        self.flags & DOUBLE_SIDED_FLAG != 0
+    }
 }
 
 pub(crate) struct Offscreen<'a> {
