@@ -224,6 +224,9 @@ pub struct Physics {
     groups: Vec<Group>,
     gravity_up: Point,
     wind: Point,
+    strength: f32,
+    wind_strength: f32,
+    wind_phase: f64,
     step_seconds: f64,
     available: f64,
     previous_inputs: ParameterPose,
@@ -233,7 +236,15 @@ pub struct Physics {
 
 impl Physics {
     pub fn open(path: &Path, ranges: &BTreeMap<String, ParameterRange>) -> Result<Self> {
-        Self::parse(&read_bounded(path, 8 * 1024 * 1024)?, ranges)
+        Self::open_with_limit(path, ranges, 8 * 1024 * 1024)
+    }
+
+    pub(crate) fn open_with_limit(
+        path: &Path,
+        ranges: &BTreeMap<String, ParameterRange>,
+        limit: u64,
+    ) -> Result<Self> {
+        Self::parse(&read_bounded(path, limit)?, ranges)
     }
 
     pub fn parse(bytes: &[u8], ranges: &BTreeMap<String, ParameterRange>) -> Result<Self> {
@@ -268,6 +279,9 @@ impl Physics {
             groups,
             gravity_up,
             wind,
+            strength: 1.0,
+            wind_strength: 0.0,
+            wind_phase: 0.0,
             step_seconds: 1.0 / f64::from(fps),
             available: 0.0,
             previous_inputs: ParameterPose::new(),
@@ -276,8 +290,43 @@ impl Physics {
         })
     }
 
+    pub fn strength(&self) -> f32 {
+        self.strength
+    }
+
+    pub fn set_strength(&mut self, strength: f32) {
+        if strength.is_finite() {
+            self.strength = strength.clamp(0.0, 2.0);
+        }
+    }
+
+    pub fn wind_strength(&self) -> f32 {
+        self.wind_strength
+    }
+
+    pub fn set_wind_strength(&mut self, wind_strength: f32) {
+        if wind_strength.is_finite() {
+            self.wind_strength = wind_strength.clamp(0.0, 1.0);
+        }
+    }
+
+    fn effective_wind(&self) -> Point {
+        if self.wind_strength <= 0.0 {
+            return self.wind;
+        }
+        let t = self.wind_phase as f32;
+        let gust_x = 0.55 + 0.3 * (t * 1.7).sin() + 0.15 * (t * 4.3).sin();
+        let gust_y = 0.15 * (t * 2.9).cos();
+        self.wind
+            + Point {
+                x: self.wind_strength * gust_x,
+                y: self.wind_strength * gust_y,
+            }
+    }
+
     pub fn reset(&mut self) {
         self.available = 0.0;
+        self.wind_phase = 0.0;
         self.initialized = false;
         for group in &mut self.groups {
             group.previous_up = self.gravity_up;
@@ -319,12 +368,15 @@ impl Physics {
                     *value = blend(*previous, *value, t);
                 }
             }
+            self.wind_phase += self.step_seconds;
+            let wind = self.effective_wind();
             for group in &mut self.groups {
                 group.step(
                     &mut self.working_pose,
                     self.gravity_up,
-                    self.wind,
+                    wind,
                     self.step_seconds as f32,
+                    self.strength,
                 );
             }
             self.available = (self.available - self.step_seconds).max(0.0);
@@ -334,7 +386,11 @@ impl Physics {
         let t = (self.available / self.step_seconds).clamp(0.0, 1.0) as f32;
         for group in &self.groups {
             for output in &group.output {
-                output.apply(pose, blend(output.previous, output.current, t));
+                output.apply(
+                    pose,
+                    blend(output.previous, output.current, t),
+                    self.strength,
+                );
             }
         }
     }
@@ -411,7 +467,14 @@ impl Group {
         })
     }
 
-    fn step(&mut self, pose: &mut ParameterPose, up: Point, wind: Point, seconds: f32) {
+    fn step(
+        &mut self,
+        pose: &mut ParameterPose,
+        up: Point,
+        wind: Point,
+        seconds: f32,
+        strength: f32,
+    ) {
         let mut anchor = Point::default();
         let mut tilt = 0.0;
         for (input, range) in &self.input {
@@ -473,17 +536,19 @@ impl Group {
             output.previous = output.current;
             output.current = (value * output.channel.scale * sign)
                 .clamp(output.range.minimum, output.range.maximum);
-            output.apply(pose, output.current);
+            output.apply(pose, output.current, strength);
         }
     }
 }
 
 impl Output {
-    fn apply(&self, pose: &mut ParameterPose, value: f32) {
+    fn apply(&self, pose: &mut ParameterPose, value: f32, strength: f32) {
         if let Some(current) = pose.get_mut(&self.channel.destination.id) {
+            let scaled = (self.range.default + (value - self.range.default) * strength)
+                .clamp(self.range.minimum, self.range.maximum);
             *current = blend(
                 *current,
-                value,
+                scaled,
                 self.channel.weight.clamp(0.0, 100.0) / 100.0,
             );
         }
@@ -542,5 +607,60 @@ mod tests {
         assert!(normal > 0.5);
         assert!((normal - evaluate(30)).abs() < 1e-5);
         assert!((normal - evaluate(120)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn strength_and_wind_modulate_physics_deterministically() {
+        let rig = br#"{
+            "Version":3,"Meta":{"Fps":60,"EffectiveForces":{"Gravity":{"X":0,"Y":-1},"Wind":{"X":0,"Y":0}}},
+            "PhysicsSettings":[{
+                "Input":[{"Source":{"Target":"Parameter","Id":"head"},"Weight":100,"Type":"Angle","Reflect":false}],
+                "Output":[{"Destination":{"Target":"Parameter","Id":"hair"},"VertexIndex":1,
+                           "Scale":2,"Weight":100,"Type":"Angle","Reflect":false}],
+                "Vertices":[
+                  {"Position":{"X":0,"Y":0},"Mobility":0,"Delay":0,"Acceleration":0,"Radius":0},
+                  {"Position":{"X":0,"Y":2},"Mobility":0.7,"Delay":0.8,"Acceleration":1,"Radius":2}
+                ],
+                "Normalization":{
+                    "Position":{"Minimum":-1,"Default":0,"Maximum":1},
+                    "Angle":{"Minimum":-30,"Default":0,"Maximum":30}
+                }
+            }]
+        }"#;
+        let ranges = ["head", "hair"]
+            .map(|id| {
+                (
+                    id.into(),
+                    ParameterRange {
+                        minimum: -2.0,
+                        default: 0.0,
+                        maximum: 2.0,
+                    },
+                )
+            })
+            .into();
+
+        let run = |strength: f32, wind_strength: f32, head: f32| {
+            let mut engine = Physics::parse(rig, &ranges).unwrap();
+            engine.set_strength(strength);
+            engine.set_wind_strength(wind_strength);
+            let mut out = 0.0;
+            for _ in 0..30 {
+                let mut pose = ParameterPose::from([("head".into(), head), ("hair".into(), 0.0)]);
+                engine.apply(&mut pose, 1.0 / 60.0);
+                out = pose["hair"];
+            }
+            out
+        };
+
+        assert!((run(0.0, 0.0, 0.8)).abs() < 1e-6);
+        let base = run(1.0, 0.0, 0.4);
+        let double = run(2.0, 0.0, 0.4);
+        assert!((double - 2.0 * base).abs() < 1e-4);
+
+        let wind_a = run(1.0, 0.8, 0.0);
+        let wind_b = run(1.0, 0.8, 0.0);
+        assert!(wind_a.abs() > 1e-3);
+        assert!((wind_a - wind_b).abs() < 1e-6);
     }
 }

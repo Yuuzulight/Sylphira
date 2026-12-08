@@ -53,7 +53,7 @@ fn color_burn_ch(b: f32, s: f32) -> f32 {
     if s <= 0.0 {
         return 0.0;
     }
-    return 1.0 - min((1.0 - b) / s, 1.0);
+    return clamp(1.0 - min((1.0 - b) / s, 1.0), 0.0, 1.0);
 }
 
 fn color_dodge_ch(b: f32, s: f32) -> f32 {
@@ -63,7 +63,7 @@ fn color_dodge_ch(b: f32, s: f32) -> f32 {
     if s >= 1.0 {
         return 1.0;
     }
-    return min(b / (1.0 - s), 1.0);
+    return clamp(b / (1.0 - s), 0.0, 1.0);
 }
 
 fn overlay_ch(b: f32, s: f32) -> f32 {
@@ -75,15 +75,15 @@ fn overlay_ch(b: f32, s: f32) -> f32 {
 
 fn soft_light_ch(b: f32, s: f32) -> f32 {
     if s <= 0.5 {
-        return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+        return clamp(b - (1.0 - 2.0 * s) * b * (1.0 - b), 0.0, 1.0);
     }
     var d: f32;
     if b <= 0.25 {
         d = ((16.0 * b - 12.0) * b + 4.0) * b;
     } else {
-        d = sqrt(b);
+        d = sqrt(max(b, 0.0));
     }
-    return b + (2.0 * s - 1.0) * (d - b);
+    return clamp(b + (2.0 * s - 1.0) * (d - b), 0.0, 1.0);
 }
 
 fn hard_light_ch(b: f32, s: f32) -> f32 {
@@ -98,14 +98,14 @@ fn lum(c: vec3f) -> f32 {
 }
 
 fn clip_color(c: vec3f) -> vec3f {
-    let l = lum(c);
+    let l = clamp(lum(c), 0.0, 1.0);
     let n = min(c.r, min(c.g, c.b));
     let x = max(c.r, max(c.g, c.b));
     var out = c;
-    if n < 0.0 && l > n {
+    if n < 0.0 && (l - n) > 1e-6 {
         out = vec3f(l) + (out - vec3f(l)) * (l / (l - n));
     }
-    if x > 1.0 && x > l {
+    if x > 1.0 && (x - l) > 1e-6 {
         out = vec3f(l) + (out - vec3f(l)) * ((1.0 - l) / (x - l));
     }
     return clamp(out, vec3f(0.0), vec3f(1.0));
@@ -143,7 +143,7 @@ fn set_sat(c: vec3f, target_sat: f32) -> vec3f {
     let max_i = idx[2];
     var out = array<f32, 3>(0.0, 0.0, 0.0);
     let range = arr[max_i] - arr[min_i];
-    if range > 0.0 {
+    if range > 1e-6 {
         out[mid_i] = ((arr[mid_i] - arr[min_i]) * target_sat) / range;
         out[max_i] = target_sat;
     }
@@ -222,19 +222,19 @@ fn blend_straight(cb: vec3f, cs: vec3f, mode: u32) -> vec3f {
 
 fn blend_extended(src: vec4f, pos: vec4f, mode: u32) -> vec4f {
     let dst = load_clamped(backdrop, pos);
-    let out_a = src.a + dst.a * (1.0 - src.a);
+    let out_a = clamp(src.a + dst.a * (1.0 - src.a), 0.0, 1.0);
     if mode == 4u {
-        return vec4f(min(src.rgb + dst.rgb, vec3f(out_a)), out_a);
+        return vec4f(clamp(src.rgb + dst.rgb, vec3f(0.0), vec3f(out_a)), out_a);
     }
-    if src.a <= 0.0 || dst.a <= 0.0 {
+    if src.a <= 1e-6 || dst.a <= 1e-6 {
         let out_rgb = src.rgb + dst.rgb * (1.0 - src.a);
-        return vec4f(min(out_rgb, vec3f(out_a)), out_a);
+        return vec4f(clamp(out_rgb, vec3f(0.0), vec3f(out_a)), out_a);
     }
     let cb = clamp(dst.rgb / dst.a, vec3f(0.0), vec3f(1.0));
     let cs = clamp(src.rgb / src.a, vec3f(0.0), vec3f(1.0));
     let blended = blend_straight(cb, cs, mode);
     let out_rgb = (1.0 - dst.a) * src.rgb + (1.0 - src.a) * dst.rgb + src.a * dst.a * blended;
-    return vec4f(min(out_rgb, vec3f(out_a)), out_a);
+    return vec4f(clamp(out_rgb, vec3f(0.0), vec3f(out_a)), out_a);
 }
 
 @fragment

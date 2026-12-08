@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::animation::ParameterPose;
 use crate::playback::TrackingInputs;
+use crate::vtube::VtubeParameterMapping;
 
 /// Maximum accepted UDP tracking payload size (64 KiB).
 pub const MAX_TRACKING_PACKET_BYTES: usize = 65_536;
@@ -325,6 +326,7 @@ pub struct TrackingController {
     latest_raw: Option<TrackingFrame>,
     filtered: TrackingFrame,
     filters: [OneEuroFilter; 15],
+    vtube_mappings: Vec<VtubeParameterMapping>,
     has_received_frame: bool,
     time_since_last_frame: f32,
     weight: f32,
@@ -349,6 +351,7 @@ impl TrackingController {
             latest_raw: None,
             filtered: TrackingFrame::neutral(),
             filters: [OneEuroFilter::default(); 15],
+            vtube_mappings: Vec::new(),
             has_received_frame: false,
             time_since_last_frame: 0.0,
             weight: 0.0,
@@ -362,6 +365,16 @@ impl TrackingController {
 
     pub fn config_mut(&mut self) -> &mut TrackingConfig {
         &mut self.config
+    }
+
+    /// Configures VTube Studio parameter mappings used by [`to_tracking_inputs`](Self::to_tracking_inputs).
+    pub fn set_vtube_mappings(&mut self, mappings: Vec<VtubeParameterMapping>) {
+        self.vtube_mappings = mappings;
+    }
+
+    /// Returns the active VTube Studio parameter mappings, if any.
+    pub fn vtube_mappings(&self) -> &[VtubeParameterMapping] {
+        &self.vtube_mappings
     }
 
     /// Updates One-Euro smoothing parameters (`min_cutoff` in Hz, `beta` speed factor).
@@ -501,6 +514,17 @@ impl TrackingController {
     pub fn to_tracking_inputs(&self) -> TrackingInputs {
         let mut params = ParameterPose::new();
         let f = self.filtered;
+        if !self.vtube_mappings.is_empty() {
+            for mapping in &self.vtube_mappings {
+                if mapping.output_live2d.is_empty() {
+                    continue;
+                }
+                if let Some(raw) = vtube_input_value(&f, &mapping.input) {
+                    params.insert(mapping.output_live2d.clone(), mapping.map_value(raw));
+                }
+            }
+            return TrackingInputs::new(params).with_weight(self.weight);
+        }
         params.insert("ParamAngleX".into(), f.head_yaw);
         params.insert("ParamAngleY".into(), f.head_pitch);
         params.insert("ParamAngleZ".into(), f.head_roll);
@@ -537,6 +561,27 @@ impl TrackingController {
             mouth_form: self.config.mouth_form.apply(f.mouth_form),
             cheek: self.config.cheek.apply(f.cheek),
         }
+    }
+}
+
+fn vtube_input_value(f: &TrackingFrame, input: &str) -> Option<f32> {
+    match input {
+        "FaceAngleX" => Some(f.head_yaw),
+        "FaceAngleY" => Some(f.head_pitch),
+        "FaceAngleZ" => Some(f.head_roll),
+        "FacePositionX" => Some(f.body_angle),
+        "FacePositionY" | "FacePositionZ" => Some(0.0),
+        "EyeOpenLeft" => Some(f.eye_left_open),
+        "EyeOpenRight" => Some(f.eye_right_open),
+        "EyeLeftX" | "EyeRightX" => Some(f.gaze_x),
+        "EyeLeftY" | "EyeRightY" => Some(f.gaze_y),
+        "MouthOpen" | "JawOpen" => Some(f.mouth_open),
+        "MouthSmile" => Some((f.mouth_form + 1.0) * 0.5),
+        "Brows" => Some(((f.brow_left_y + f.brow_right_y) * 0.5 + 1.0) * 0.5),
+        "BrowLeftY" => Some(f.brow_left_y),
+        "BrowRightY" => Some(f.brow_right_y),
+        "CheekPuff" => Some(f.cheek),
+        _ => None,
     }
 }
 
@@ -1503,5 +1548,53 @@ mod tests {
             ctrl.step(0.05);
         }
         assert!((ctrl.weight() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn controller_applies_vtube_parameter_mappings() {
+        let mut ctrl = TrackingController::new();
+        ctrl.set_vtube_mappings(vec![
+            VtubeParameterMapping {
+                input: "FaceAngleX".into(),
+                input_range_lower: -30.0,
+                input_range_upper: 30.0,
+                output_range_lower: -30.0,
+                output_range_upper: 30.0,
+                output_live2d: "AngleX".into(),
+                ..Default::default()
+            },
+            VtubeParameterMapping {
+                input: "EyeRightX".into(),
+                input_range_lower: -1.0,
+                input_range_upper: 1.0,
+                output_range_lower: 1.0,
+                output_range_upper: -1.0,
+                clamp_input: true,
+                clamp_output: true,
+                output_live2d: "ParamEyeBallX".into(),
+                ..Default::default()
+            },
+            VtubeParameterMapping {
+                input: "CheekPuff".into(),
+                input_range_lower: 0.0,
+                input_range_upper: 1.0,
+                output_range_lower: 0.0,
+                output_range_upper: 1.0,
+                output_live2d: "CheeckPuff".into(),
+                ..Default::default()
+            },
+        ]);
+        ctrl.push_frame(TrackingFrame {
+            head_yaw: 15.0,
+            gaze_x: 0.5,
+            cheek: 0.8,
+            ..TrackingFrame::neutral()
+        });
+        ctrl.step(0.05);
+        let inputs = ctrl.to_tracking_inputs();
+        assert!((inputs.parameters["AngleX"] - 15.0).abs() < 1e-4);
+        assert!((inputs.parameters["ParamEyeBallX"] - (-0.5)).abs() < 1e-4);
+        assert!((inputs.parameters["CheeckPuff"] - 0.8).abs() < 1e-4);
+        assert!(!inputs.parameters.contains_key("ParamAngleX"));
     }
 }

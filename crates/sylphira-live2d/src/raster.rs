@@ -356,6 +356,12 @@ impl Surface {
             if !area.is_finite() || area == 0.0 {
                 continue;
             }
+            // Cubism front-facing triangles are CCW in Y-up model space, which gives
+            // negative signed area under screen-space Y-down coordinates.
+            let double_sided = mesh.is_double_sided();
+            if area > 0.0 && !double_sided {
+                continue;
+            }
             if area < 0.0 {
                 points.swap(1, 2);
                 uvs.swap(1, 2);
@@ -442,38 +448,68 @@ pub(crate) fn blend_premultiplied(
     src_a: f32,
     blend: ColorBlendMode,
 ) -> ([f32; 3], f32) {
+    let dst_a = if dst_a.is_finite() {
+        dst_a.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let src_a = if src_a.is_finite() {
+        src_a.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dst_rgb = dst_rgb.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, dst_a)
+        } else {
+            0.0
+        }
+    });
+    let src_rgb = src_rgb.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, src_a)
+        } else {
+            0.0
+        }
+    });
     match blend {
         ColorBlendMode::Normal => {
-            let out_a = src_a + dst_a * (1.0 - src_a);
-            let out_rgb = [0, 1, 2].map(|i| src_rgb[i] + dst_rgb[i] * (1.0 - src_a));
+            let out_a = (src_a + dst_a * (1.0 - src_a)).clamp(0.0, 1.0);
+            let out_rgb =
+                [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i] * (1.0 - src_a)).clamp(0.0, out_a));
             (out_rgb, out_a)
         }
         ColorBlendMode::AddCompatible => {
             let out_a = dst_a;
-            let out_rgb = [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i]).min(out_a));
+            let out_rgb = [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i]).clamp(0.0, out_a));
             (out_rgb, out_a)
         }
         ColorBlendMode::MultiplyCompatible => {
             let out_a = dst_a;
-            let out_rgb = [0, 1, 2].map(|i| src_rgb[i] * dst_rgb[i] + dst_rgb[i] * (1.0 - src_a));
+            let out_rgb = [0, 1, 2]
+                .map(|i| (src_rgb[i] * dst_rgb[i] + dst_rgb[i] * (1.0 - src_a)).clamp(0.0, out_a));
             (out_rgb, out_a)
         }
         ColorBlendMode::AddGlow => {
-            let out_a = src_a + dst_a * (1.0 - src_a);
-            let out_rgb = [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i]).min(out_a));
+            let out_a = (src_a + dst_a * (1.0 - src_a)).clamp(0.0, 1.0);
+            let out_rgb = [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i]).clamp(0.0, out_a));
             (out_rgb, out_a)
         }
         _ => {
-            let out_a = src_a + dst_a * (1.0 - src_a);
-            if src_a <= 0.0 || dst_a <= 0.0 {
-                let out_rgb = [0, 1, 2].map(|i| src_rgb[i] + dst_rgb[i] * (1.0 - src_a));
+            let out_a = (src_a + dst_a * (1.0 - src_a)).clamp(0.0, 1.0);
+            if src_a <= 1e-6 || dst_a <= 1e-6 {
+                let out_rgb =
+                    [0, 1, 2].map(|i| (src_rgb[i] + dst_rgb[i] * (1.0 - src_a)).clamp(0.0, out_a));
                 return (out_rgb, out_a);
             }
             let cb = dst_rgb.map(|c| (c / dst_a).clamp(0.0, 1.0));
             let cs = src_rgb.map(|c| (c / src_a).clamp(0.0, 1.0));
             let blended = blend_straight(cb, cs, blend);
             let out_rgb = [0, 1, 2].map(|i| {
-                (1.0 - dst_a) * src_rgb[i] + (1.0 - src_a) * dst_rgb[i] + src_a * dst_a * blended[i]
+                ((1.0 - dst_a) * src_rgb[i]
+                    + (1.0 - src_a) * dst_rgb[i]
+                    + src_a * dst_a * blended[i])
+                    .clamp(0.0, out_a)
             });
             (out_rgb, out_a)
         }
@@ -500,7 +536,7 @@ fn blend_channel(b: f32, s: f32, blend: ColorBlendMode) -> f32 {
             } else if s <= 0.0 {
                 0.0
             } else {
-                1.0 - ((1.0 - b) / s).min(1.0)
+                (1.0 - ((1.0 - b) / s).min(1.0)).clamp(0.0, 1.0)
             }
         }
         ColorBlendMode::LinearBurn => (b + s - 1.0).max(0.0),
@@ -512,7 +548,7 @@ fn blend_channel(b: f32, s: f32, blend: ColorBlendMode) -> f32 {
             } else if s >= 1.0 {
                 1.0
             } else {
-                (b / (1.0 - s)).min(1.0)
+                (b / (1.0 - s)).clamp(0.0, 1.0)
             }
         }
         ColorBlendMode::Overlay => {
@@ -524,14 +560,14 @@ fn blend_channel(b: f32, s: f32, blend: ColorBlendMode) -> f32 {
         }
         ColorBlendMode::SoftLight => {
             if s <= 0.5 {
-                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+                (b - (1.0 - 2.0 * s) * b * (1.0 - b)).clamp(0.0, 1.0)
             } else {
                 let d = if b <= 0.25 {
                     ((16.0 * b - 12.0) * b + 4.0) * b
                 } else {
-                    b.sqrt()
+                    b.max(0.0).sqrt()
                 };
-                b + (2.0 * s - 1.0) * (d - b)
+                (b + (2.0 * s - 1.0) * (d - b)).clamp(0.0, 1.0)
             }
         }
         ColorBlendMode::HardLight => {
@@ -555,15 +591,15 @@ fn lum(c: [f32; 3]) -> f32 {
 }
 
 fn clip_color(c: [f32; 3]) -> [f32; 3] {
-    let l = lum(c);
+    let l = lum(c).clamp(0.0, 1.0);
     let n = c[0].min(c[1]).min(c[2]);
     let x = c[0].max(c[1]).max(c[2]);
     let mut out = c;
-    if n < 0.0 && l > n {
+    if n < 0.0 && (l - n) > 1e-6 {
         let scale = l / (l - n);
         out = out.map(|v| l + (v - l) * scale);
     }
-    if x > 1.0 && x > l {
+    if x > 1.0 && (x - l) > 1e-6 {
         let scale = (1.0 - l) / (x - l);
         out = out.map(|v| l + (v - l) * scale);
     }
@@ -593,7 +629,7 @@ fn set_sat(c: [f32; 3], target_sat: f32) -> [f32; 3] {
     let (min_i, mid_i, max_i) = (idx[0], idx[1], idx[2]);
     let mut out = [0.0; 3];
     let range = c[max_i] - c[min_i];
-    if range > 0.0 {
+    if range > 1e-6 {
         out[mid_i] = ((c[mid_i] - c[min_i]) * target_sat) / range;
         out[max_i] = target_sat;
     }
@@ -638,7 +674,7 @@ mod tests {
             opacity: 1.0,
             positions: &quad,
             uvs: &quad,
-            indices: &[0, 1, 2, 0, 3, 2],
+            indices: &[0, 2, 1, 0, 3, 2],
             masks: &[],
             multiply: [1.0; 4],
             screen: [0.0; 4],
@@ -668,7 +704,7 @@ mod tests {
             Point { x: 1.0, y: 0.0 },
             Point { x: 0.0, y: 0.0 },
         ];
-        (pos, uv, [0, 1, 2, 0, 2, 3])
+        (pos, uv, [0, 2, 1, 0, 3, 2])
     }
 
     fn solid_tex(r: u8, g: u8, b: u8, a: u8) -> Texture {
@@ -847,5 +883,92 @@ mod tests {
         // Right half (x=2) was blended with Multiply @ 0.5 opacity, so it is darker than backdrop.
         let right = &frame.pixels[2 * 4..2 * 4 + 4];
         assert!(right[2] < 200 && right[3] == 255);
+    }
+
+    #[test]
+    fn cpu_backface_culling_respects_double_sided_flag() {
+        use crate::scene::DOUBLE_SIDED_FLAG;
+        // Screen-space Y-down triangle: front-facing (model CCW) has negative signed area.
+        let pos = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 4.0, y: 4.0 },
+            Point { x: 4.0, y: 0.0 },
+        ];
+        let uv = [
+            Point { x: 0.0, y: 1.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 1.0, y: 1.0 },
+        ];
+        let textures = [solid_tex(255, 100, 50, 255)];
+
+        let make_scene = |indices: &'static [u16], flags: u8| Scene {
+            meshes: vec![Mesh {
+                order: 0,
+                flags,
+                visible: true,
+                texture: 0,
+                opacity: 1.0,
+                positions: &pos,
+                uvs: &uv,
+                indices,
+                masks: &[],
+                multiply: [1.0; 4],
+                screen: [0.0; 4],
+                blend: ColorBlendMode::Normal,
+                parent_part: None,
+            }],
+            offscreens: Vec::new(),
+            part_parents: Vec::new(),
+            part_offscreens: Vec::new(),
+        };
+
+        let front =
+            render_scene(&make_scene(&[0, 1, 2], 0), &[pos.to_vec()], &textures, 4, 4).unwrap();
+        assert_eq!(&front.pixels[3 * 4..][..4], &[50, 100, 255, 255]);
+
+        let back_culled =
+            render_scene(&make_scene(&[0, 2, 1], 0), &[pos.to_vec()], &textures, 4, 4).unwrap();
+        assert!(back_culled.pixels.iter().all(|&b| b == 0));
+
+        let back_double = render_scene(
+            &make_scene(&[0, 2, 1], DOUBLE_SIDED_FLAG),
+            &[pos.to_vec()],
+            &textures,
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(front.pixels, back_double.pixels);
+    }
+
+    #[test]
+    fn all_18_blend_modes_handle_edge_inputs_without_nan() {
+        let edges: &[([f32; 3], f32)] = &[
+            ([0.0, 0.0, 0.0], 0.0),
+            ([0.0, 0.0, 0.0], 1.0),
+            ([1.0, 1.0, 1.0], 1.0),
+            ([1.0, 0.0, 0.0], 1.0),
+            ([0.0, 1.0, 0.5], 0.5),
+            ([0.001, 0.001, 0.001], 0.004),
+            ([0.5, 0.5, 0.5], 0.5),
+        ];
+        for mode in ColorBlendMode::ALL {
+            for &(dst_rgb, dst_a) in edges {
+                for &(src_rgb, src_a) in edges {
+                    let (out_rgb, out_a) =
+                        blend_premultiplied(dst_rgb, dst_a, src_rgb, src_a, mode);
+                    assert!(
+                        out_a.is_finite() && (0.0..=1.0).contains(&out_a),
+                        "{mode:?} out_a={out_a}"
+                    );
+                    for ch in out_rgb {
+                        assert!(
+                            ch.is_finite() && (0.0..=out_a + 1e-5).contains(&ch),
+                            "{mode:?} ch={ch} out_a={out_a} dst=({dst_rgb:?},{dst_a}) src=({src_rgb:?},{src_a})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

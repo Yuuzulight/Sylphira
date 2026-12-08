@@ -148,7 +148,16 @@ impl Motion {
         fade_in: Option<f32>,
         fade_out: Option<f32>,
     ) -> Result<Self> {
-        let bytes = read_bounded(path, MAX_ANIMATION_BYTES)?;
+        Self::open_with_fades_and_limit(path, fade_in, fade_out, MAX_ANIMATION_BYTES)
+    }
+
+    pub(crate) fn open_with_fades_and_limit(
+        path: &Path,
+        fade_in: Option<f32>,
+        fade_out: Option<f32>,
+        limit: u64,
+    ) -> Result<Self> {
+        let bytes = read_bounded(path, limit)?;
         Self::parse_with_fades(&bytes, fade_in, fade_out)
     }
 
@@ -607,15 +616,34 @@ enum Blend {
 
 impl Expression {
     pub fn open(path: &Path) -> Result<Self> {
-        let bytes = read_bounded(path, MAX_ANIMATION_BYTES)?;
-        Self::parse(&bytes)
+        Self::open_with_fades_and_limit(path, None, None, MAX_ANIMATION_BYTES)
+    }
+
+    pub(crate) fn open_with_limit(path: &Path, limit: u64) -> Result<Self> {
+        Self::open_with_fades_and_limit(path, None, None, limit)
+    }
+
+    pub(crate) fn open_with_fades_and_limit(
+        path: &Path,
+        fade_in: Option<f32>,
+        fade_out: Option<f32>,
+        limit: u64,
+    ) -> Result<Self> {
+        let bytes = read_bounded(path, limit)?;
+        Self::parse_with_fades(&bytes, fade_in, fade_out)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_fades(bytes, None, None)
+    }
+
+    fn parse_with_fades(bytes: &[u8], fade_in: Option<f32>, fade_out: Option<f32>) -> Result<Self> {
         let file: ExpressionFile = parse_json(bytes)?;
+        let meta_fade_in = resolve_fade_time(file.fade_in_time, DEFAULT_FADE_TIME)?;
+        let meta_fade_out = resolve_fade_time(file.fade_out_time, DEFAULT_FADE_TIME)?;
         Ok(Self {
-            fade_in_time: resolve_fade_time(file.fade_in_time, DEFAULT_FADE_TIME)?,
-            fade_out_time: resolve_fade_time(file.fade_out_time, DEFAULT_FADE_TIME)?,
+            fade_in_time: resolve_fade_time(fade_in, meta_fade_in)?,
+            fade_out_time: resolve_fade_time(fade_out, meta_fade_out)?,
             parameters: file.parameters,
         })
     }

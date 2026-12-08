@@ -171,7 +171,7 @@ impl Model {
             let moc = NonNull::new(revive(moc, size))
                 .ok_or(Error::Invalid("Cubism could not revive the MOC3"))?;
             let size = model_size(moc.as_ptr());
-            if size == 0 || size > 128 * 1024 * 1024 {
+            if size == 0 || size > 512 * 1024 * 1024 {
                 return Err(Error::Invalid("invalid Cubism model memory size"));
             }
             let model_buffer = Aligned::new(size as usize, 16)?;
