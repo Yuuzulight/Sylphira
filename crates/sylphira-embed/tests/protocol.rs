@@ -278,7 +278,9 @@ fn renders_user_supplied_live2d_model_through_stdio() {
     let (header, pixels) = protocol.exchange(open("live2d", &model, 320, 320));
     assert_eq!(header["ok"], true, "{header}");
     assert_eq!(pixels.len(), 320 * 320 * 4);
-    assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    let (rgba_pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(rgba_pixels.iter().any(|pixel| pixel[3] > 0));
 
     thread::sleep(Duration::from_millis(60));
     let (header, _) = protocol.exchange(json!({"type":"update","state":"talking","open":0.75}));
