@@ -217,6 +217,26 @@ impl GpuVrmAvatar {
         Self::new_with_options(model, device, queue, width, height, GpuOptions::default())
     }
 
+    /// Creates a headless GPU device/queue and initializes [`GpuVrmAvatar`].
+    pub fn new_headless(
+        model: VrmModel,
+        width: u32,
+        height: u32,
+        options: GpuOptions,
+    ) -> Result<(Self, Device, Queue)> {
+        let instance = Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .map_err(|_| Error::Invalid("no compatible GPU adapter"))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                .map_err(|_| Error::Invalid("failed to create GPU device"))?;
+        let avatar = Self::new_with_options(model, &device, &queue, width, height, options)?;
+        Ok((avatar, device, queue))
+    }
+
     pub fn new_with_options(
         model: VrmModel,
         device: &Device,

@@ -886,10 +886,10 @@ mod tests {
         let m = Mat4::from_trs(t, r, s);
         let inv = m.inverse();
         let prod = m * inv;
-        for c in 0..4 {
-            for r in 0..4 {
+        for (c, col) in prod.cols.iter().enumerate() {
+            for (r, &actual) in col.iter().enumerate() {
                 let expected = if c == r { 1.0 } else { 0.0 };
-                assert!(approx(prod.cols[c][r], expected), "mismatch at ({c},{r})");
+                assert!(approx(actual, expected), "mismatch at ({c},{r})");
             }
         }
     }
