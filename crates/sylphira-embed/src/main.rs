@@ -8,7 +8,7 @@ use sylphira::{AvatarState, LipSync};
 use model::{OutputSize, RenderModel};
 use wire::{Request, Response};
 
-const STEP_INTERVAL: Duration = Duration::from_millis(50);
+const STEP_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_ELAPSED: Duration = Duration::from_millis(250);
 const MAX_DIMENSION: u32 = 640;
 
@@ -126,6 +126,8 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
                 cubism_core_path,
                 width,
                 height,
+                framing,
+                extreme_limits,
             } => {
                 if version != wire::VERSION {
                     wire::send(output, &Response::error("unsupported_version"), &[])?;
@@ -136,7 +138,14 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
                     continue;
                 }
                 let result = OutputSize::new(width, height).and_then(|size| {
-                    RenderModel::open(format, &model_path, cubism_core_path.as_deref(), size)
+                    RenderModel::open(
+                        format,
+                        &model_path,
+                        cubism_core_path.as_deref(),
+                        size,
+                        framing,
+                        extreme_limits,
+                    )
                 });
                 match result {
                     Ok(model) => {

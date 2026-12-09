@@ -18,14 +18,18 @@ For Live2D, Mana supplies the absolute path to a trusted Cubism Core through
 `.model3.json` manifest with its model assets. Keep the Cubism Core and model
 assets separate from the renderer executable.
 
+`sylphira-embed` renders Live2D via headless `wgpu` GPU acceleration when an
+adapter is available, falling back seamlessly to CPU rendering when no GPU is
+present or when `SYLPHIRA_EMBED_BACKEND=cpu` is set.
+
 ## Playback
 
 | Mana input | Sylphira request |
 | --- | --- |
-| Avatar selection | `open` with the selected manifest or sprite |
+| Avatar selection | `open` with `modelPath`, optional `framing` (`"full"`, `"waist"`, or `"bust"`), and optional `extremeLimits` |
 | Companion state | `update` with `state` |
 | Lip sync | `update` with the `open` and `form` values |
-| Animation timer | Empty `update` after the suggested `nextFrameMs` delay |
+| Animation timer | Empty `update` after the suggested `nextFrameMs` delay (33 ms cadence) |
 | View closes or avatar changes | `close` |
 
 On a frame response, convert Sylphira's premultiplied BGRA to the display

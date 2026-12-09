@@ -104,6 +104,29 @@ impl FixtureDir {
         writer.write_image_data(&bytes).unwrap();
         path
     }
+
+    fn banded_png(&self, name: &str, width: u32, height: u32) -> PathBuf {
+        let path = self.0.join(name);
+        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            let rgba = if y < height / 3 {
+                [255, 0, 0, 255]
+            } else if y < (height * 2) / 3 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for _ in 0..width {
+                bytes.extend_from_slice(&rgba);
+            }
+        }
+        writer.write_image_data(&bytes).unwrap();
+        path
+    }
 }
 
 impl Drop for FixtureDir {
@@ -265,6 +288,133 @@ fn live2d_request_cannot_override_the_configured_native_core() {
 
     request["cubismCorePath"] = json!(core);
     assert_eq!(protocol.exchange(request).0["error"], "live2d_open_failed");
+}
+
+#[test]
+fn open_supports_backward_compatible_defaults_framing_and_extreme_limits() {
+    let fixtures = FixtureDir::create();
+    let png = fixtures.banded_png("banded.png", 30, 30);
+
+    // Omitting framing and extremeLimits matches "full" framing.
+    let mut legacy = Protocol::start();
+    legacy.hello();
+    let (legacy_header, legacy_pixels) = legacy.exchange(json!({
+        "type": "open",
+        "version": 1,
+        "format": "sprite",
+        "modelPath": png,
+        "width": 12,
+        "height": 12
+    }));
+    assert_eq!(legacy_header["ok"], true);
+
+    let mut full = Protocol::start();
+    full.hello();
+    let (full_header, full_pixels) = full.exchange(json!({
+        "type": "open",
+        "version": 1,
+        "format": "sprite",
+        "modelPath": png,
+        "width": 12,
+        "height": 12,
+        "framing": "full",
+        "extremeLimits": true
+    }));
+    assert_eq!(full_header["ok"], true);
+    assert_eq!(legacy_pixels, full_pixels);
+    // Full frame includes bottom blue band (BGRA [255, 0, 0, 255]).
+    assert_eq!(
+        &full_pixels[(11 * 12) * 4..(11 * 12) * 4 + 4],
+        &[255, 0, 0, 255]
+    );
+
+    // Waist crops upper 58% (red + green, no blue).
+    let mut waist = Protocol::start();
+    waist.hello();
+    let (waist_header, waist_pixels) = waist.exchange(json!({
+        "type": "open",
+        "version": 1,
+        "format": "sprite",
+        "modelPath": png,
+        "width": 12,
+        "height": 12,
+        "framing": "waist"
+    }));
+    assert_eq!(waist_header["ok"], true);
+    assert_eq!(&waist_pixels[0..4], &[0, 0, 255, 255]);
+    assert_eq!(
+        &waist_pixels[(11 * 12) * 4..(11 * 12) * 4 + 4],
+        &[0, 255, 0, 255]
+    );
+
+    // Bust crops upper 36% (no blue).
+    let mut bust = Protocol::start();
+    bust.hello();
+    let (bust_header, bust_pixels) = bust.exchange(json!({
+        "type": "open",
+        "version": 1,
+        "format": "sprite",
+        "modelPath": png,
+        "width": 12,
+        "height": 12,
+        "framing": "bust"
+    }));
+    assert_eq!(bust_header["ok"], true);
+    assert_eq!(&bust_pixels[0..4], &[0, 0, 255, 255]);
+    assert!(
+        bust_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px != [255, 0, 0, 255])
+    );
+
+    // Invalid framing variant fails parsing as invalid_request.
+    let mut invalid = Protocol::start();
+    invalid.hello();
+    assert_eq!(
+        invalid
+            .exchange(json!({
+                "type": "open",
+                "version": 1,
+                "format": "sprite",
+                "modelPath": png,
+                "width": 12,
+                "height": 12,
+                "framing": "closeup"
+            }))
+            .0["error"],
+        "invalid_request"
+    );
+
+    // Extreme limits flag is accepted for Live2D requests and proceeds to asset loading.
+    let model = fixtures.0.join("example.model3.json");
+    let core = fixtures.0.join(if cfg!(target_os = "windows") {
+        "Live2DCubismCore.dll"
+    } else if cfg!(target_os = "macos") {
+        "libLive2DCubismCore.dylib"
+    } else {
+        "libLive2DCubismCore.so"
+    });
+    fs::write(&core, "not a library").unwrap();
+    fs::write(&model, "{}").unwrap();
+    let mut live2d = Protocol::start_with_core(Some(&core));
+    live2d.hello();
+    assert_eq!(
+        live2d
+            .exchange(json!({
+                "type": "open",
+                "version": 1,
+                "format": "live2d",
+                "modelPath": model,
+                "width": 128,
+                "height": 128,
+                "framing": "bust",
+                "extremeLimits": true
+            }))
+            .0["error"],
+        "live2d_open_failed"
+    );
 }
 
 #[test]

@@ -17,8 +17,8 @@ of bytes in its `bytes` field. Standard output carries this protocol exclusively
 | Request | Purpose |
 | --- | --- |
 | `{"type":"hello","version":1}` | First request. Returns `formats` containing `sprite` and `live2d`. |
-| `{"type":"open","version":1,"format":"live2d","modelPath":"/local/avatar/avatar.model3.json","width":240,"height":320}` | Loads the local avatar and returns its first frame. Width and height are each 1 through 640. Live2D uses model canvas layout. Sprites are fitted into the requested dimensions. |
-| `{"type":"update","state":"talking","open":0.65,"form":0.1}` | Applies state and lip sync. Omitted fields keep their value. An empty update advances timed animation. Render work and frame delivery are limited to at most one update per 50 ms. Timing uses the child process clock. |
+| `{"type":"open","version":1,"format":"live2d","modelPath":"/local/avatar/avatar.model3.json","width":240,"height":320,"framing":"bust","extremeLimits":false}` | Loads the local avatar and returns its first frame. Width and height are each 1 through 640. Optional `framing` (`"full"` default, `"waist"`, or `"bust"`) crops/zooms to the full canvas, upper torso, or head/bust. Optional `extremeLimits` (`false` default) raises Live2D asset limits to `LoadLimits::extreme()` (up to 64 textures / 2048 MiB). |
+| `{"type":"update","state":"talking","open":0.65,"form":0.1}` | Applies state and lip sync. Omitted fields keep their value. An empty update advances timed animation. Render work and frame delivery are limited to at most one update per 33 ms (~30 FPS). Timing uses the child process clock. |
 | `{"type":"close"}` | Acknowledges the request and exits. |
 
 Successful headers contain `version:1`, `ok:true`, and `bytes`.
@@ -40,6 +40,11 @@ library installed separately. A request's optional `cubismCorePath` must resolve
 to that same configured path. Core executes native code and parses the MOC3
 within the child process. Import approval and trust for SDK binaries and model
 assets belong to the native host.
+
+For `live2d`, `sylphira-embed` attempts headless `wgpu` GPU rendering with a
+reusable readback staging buffer and automatically falls back to CPU
+rasterization if no compatible GPU adapter or device is available. Set
+`SYLPHIRA_EMBED_BACKEND=cpu` to force CPU rasterization explicitly.
 
 Build the sidecar using `cargo build --locked --release -p sylphira-embed` for
 the same operating system and architecture as the host. Package the resulting

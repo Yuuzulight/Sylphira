@@ -14,6 +14,15 @@ pub enum Format {
     Live2d,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Framing {
+    Bust,
+    Waist,
+    #[default]
+    Full,
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "type",
@@ -31,6 +40,10 @@ pub enum Request {
         cubism_core_path: Option<PathBuf>,
         width: u32,
         height: u32,
+        #[serde(default)]
+        framing: Framing,
+        #[serde(default)]
+        extreme_limits: bool,
     },
     Update {
         state: Option<String>,

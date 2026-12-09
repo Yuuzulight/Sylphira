@@ -3,10 +3,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::wire::Format;
+use crate::wire::{Format, Framing};
 use crate::{MAX_DIMENSION, STEP_INTERVAL};
 use sylphira::{Avatar, AvatarState, Frame, LipSync, SpriteAvatar, StaticAvatar};
-use sylphira_live2d::{Live2dAvatar, Live2dModel};
+use sylphira_live2d::{CanvasRect, Live2dModel, Live2dPlayer, LoadLimits, gpu::GpuAvatar};
 
 #[derive(Clone, Copy)]
 pub struct OutputSize {
@@ -27,9 +27,17 @@ impl OutputSize {
 }
 
 pub struct RenderModel {
-    avatar: Box<dyn Avatar>,
-    sprite_frame: Option<Frame>,
+    backend: RenderBackend,
     size: OutputSize,
+}
+
+enum RenderBackend {
+    Sprite {
+        avatar: Box<dyn Avatar>,
+        frame: Frame,
+        framing: Framing,
+    },
+    Live2d(Box<Live2dSession>),
 }
 
 impl RenderModel {
@@ -38,14 +46,16 @@ impl RenderModel {
         requested_model: &Path,
         requested_core: Option<&Path>,
         size: OutputSize,
+        framing: Framing,
+        extreme_limits: bool,
     ) -> Result<Self, &'static str> {
         let model = canonical_local_path(requested_model).ok_or("invalid_model_path")?;
-        let avatar: Box<dyn Avatar> = match format {
+        let backend = match format {
             Format::Sprite => {
                 if requested_core.is_some() {
                     return Err("unexpected_cubism_core");
                 }
-                if model.is_dir() {
+                let avatar: Box<dyn Avatar> = if model.is_dir() {
                     check_sprite_directory(&model)?;
                     Box::new(SpriteAvatar::open(model).map_err(|_| "sprite_open_failed")?)
                 } else if model.is_file() && has_suffix(&model, ".png") {
@@ -53,6 +63,16 @@ impl RenderModel {
                     Box::new(StaticAvatar::open(model).map_err(|_| "sprite_open_failed")?)
                 } else {
                     return Err("invalid_sprite_path");
+                };
+                let frame = Frame {
+                    width: size.width,
+                    height: size.height,
+                    pixels: vec![0; (size.width * size.height * 4) as usize],
+                };
+                RenderBackend::Sprite {
+                    avatar,
+                    frame,
+                    framing,
                 }
             }
             Format::Live2d => {
@@ -60,60 +80,337 @@ impl RenderModel {
                     return Err("invalid_live2d_path");
                 }
                 let core = trusted_core(requested_core)?;
-                // The native host supplies the trusted Core path and a user-approved
-                // model. Core and the model parser execute in this disposable child.
-                let model = unsafe { Live2dModel::open(&core, &model) }
-                    .map_err(|_| "live2d_open_failed")?;
-                let mut avatar = Live2dAvatar::new(model, size.width, size.height)
-                    .map_err(|_| "live2d_render_failed")?;
-                avatar.set_frame_interval(STEP_INTERVAL);
-                Box::new(avatar)
+                RenderBackend::Live2d(Box::new(Live2dSession::open(
+                    &core,
+                    &model,
+                    size,
+                    framing,
+                    extreme_limits,
+                )?))
             }
         };
-        let sprite_frame = matches!(format, Format::Sprite).then(|| Frame {
-            width: size.width,
-            height: size.height,
-            pixels: vec![0; (size.width * size.height * 4) as usize],
-        });
-        Ok(Self {
-            avatar,
-            sprite_frame,
-            size,
-        })
-    }
-
-    fn frame(&self) -> &Frame {
-        self.sprite_frame
-            .as_ref()
-            .unwrap_or_else(|| self.avatar.frame())
+        Ok(Self { backend, size })
     }
 
     pub fn set_state(&mut self, state: AvatarState) -> bool {
-        self.avatar.set_state(state)
+        match &mut self.backend {
+            RenderBackend::Sprite { avatar, .. } => avatar.set_state(state),
+            RenderBackend::Live2d(session) => session.set_state(state),
+        }
     }
 
     pub fn set_lip_sync(&mut self, lip: LipSync) -> bool {
-        self.avatar.set_lip_sync(lip)
+        match &mut self.backend {
+            RenderBackend::Sprite { avatar, .. } => avatar.set_lip_sync(lip),
+            RenderBackend::Live2d(session) => session.set_lip_sync(lip),
+        }
     }
 
     pub fn advance(&mut self, elapsed: Duration) -> bool {
-        self.avatar.advance(elapsed)
+        match &mut self.backend {
+            RenderBackend::Sprite { avatar, .. } => avatar.advance(elapsed),
+            RenderBackend::Live2d(session) => session.advance(elapsed),
+        }
     }
 
     pub fn next_frame_due(&self) -> Option<Duration> {
-        self.avatar.next_frame_due()
+        match &self.backend {
+            RenderBackend::Sprite { avatar, .. } => avatar.next_frame_due(),
+            RenderBackend::Live2d(session) => session.next_frame_due(),
+        }
     }
 
     pub fn prepare_frame(&mut self) -> Option<&Frame> {
-        if let Some(sprite) = &mut self.sprite_frame {
-            draw_sprite(self.avatar.frame(), sprite);
-        }
-        let frame = self.frame();
+        let frame = match &mut self.backend {
+            RenderBackend::Sprite {
+                avatar,
+                frame,
+                framing,
+            } => {
+                draw_sprite(avatar.frame(), frame, *framing);
+                frame
+            }
+            RenderBackend::Live2d(session) => session.prepare_frame()?,
+        };
         let valid = frame.width == self.size.width
             && frame.height == self.size.height
             && frame.pixels.len() == (self.size.width * self.size.height * 4) as usize;
         valid.then_some(frame)
     }
+}
+
+enum Live2dBackend {
+    Gpu(Box<GpuBackend>),
+    Cpu(Box<Live2dModel>),
+}
+
+struct GpuBackend {
+    avatar: GpuAvatar,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    staging_buffer: wgpu::Buffer,
+    row_bytes: u32,
+    padded_row_bytes: u32,
+}
+
+impl GpuBackend {
+    fn try_init(
+        model: Live2dModel,
+        size: OutputSize,
+    ) -> std::result::Result<Self, Option<Box<Live2dModel>>> {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: None,
+                ..Default::default()
+            }))
+        else {
+            return Err(Some(Box::new(model)));
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return Err(Some(Box::new(model)));
+        };
+        let Ok(avatar) = GpuAvatar::new(model, &device, &queue, size.width, size.height) else {
+            return Err(None);
+        };
+        let row_bytes = size.width * 4;
+        let padded_row_bytes = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Live2D embed readback"),
+            size: u64::from(padded_row_bytes) * u64::from(size.height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self {
+            avatar,
+            device,
+            queue,
+            staging_buffer,
+            row_bytes,
+            padded_row_bytes,
+        })
+    }
+
+    fn render_into(&mut self, region: Option<CanvasRect>, output: &mut Frame) -> bool {
+        let render_result = match region {
+            Some(region) => self.avatar.render_region(region),
+            None => self.avatar.render(),
+        };
+        if render_result.is_err() {
+            return false;
+        }
+        let texture = self.avatar.texture();
+        let size = texture.size();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Live2D embed readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row_bytes),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let submission = self.queue.submit([encoder.finish()]);
+        let slice = self.staging_buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result);
+        });
+        if self
+            .device
+            .poll(wgpu::PollType::wait_for(submission))
+            .is_err()
+        {
+            return false;
+        }
+        if !matches!(recv.recv(), Ok(Ok(()))) {
+            return false;
+        }
+        {
+            let mapped = slice.get_mapped_range();
+            let row_bytes = self.row_bytes as usize;
+            let padded = self.padded_row_bytes as usize;
+            let height = size.height as usize;
+            if padded == row_bytes {
+                output.pixels.copy_from_slice(&mapped[..row_bytes * height]);
+            } else {
+                for (dst_row, src_row) in output
+                    .pixels
+                    .chunks_exact_mut(row_bytes)
+                    .zip(mapped.chunks_exact(padded))
+                {
+                    dst_row.copy_from_slice(&src_row[..row_bytes]);
+                }
+            }
+        }
+        self.staging_buffer.unmap();
+        true
+    }
+}
+
+struct Live2dSession {
+    backend: Live2dBackend,
+    player: Live2dPlayer,
+    state: AvatarState,
+    lip_sync: LipSync,
+    framing_region: Option<CanvasRect>,
+    frame: Frame,
+    dirty: bool,
+}
+
+impl Live2dSession {
+    fn open(
+        core: &Path,
+        model_path: &Path,
+        size: OutputSize,
+        framing: Framing,
+        extreme_limits: bool,
+    ) -> Result<Self, &'static str> {
+        let limits = if extreme_limits {
+            LoadLimits::extreme()
+        } else {
+            LoadLimits::standard()
+        };
+        // The native host supplies the trusted Core path and a user-approved
+        // model. Core and the model parser execute in this disposable child.
+        let open_model = || unsafe { Live2dModel::open_with_limits(core, model_path, limits) };
+        let mut model = open_model().map_err(|_| "live2d_open_failed")?;
+        let mut player = Live2dPlayer::from_model(&model).map_err(|_| "live2d_open_failed")?;
+        let (pose, _) = player.step(0.0);
+        model
+            .apply_model_pose(&pose)
+            .map_err(|_| "live2d_render_failed")?;
+        let framing_region = compute_live2d_framing(&model, framing, size)?;
+
+        let use_cpu = std::env::var_os("SYLPHIRA_EMBED_BACKEND")
+            .is_some_and(|value| value.eq_ignore_ascii_case("cpu"));
+        let backend = if use_cpu {
+            Live2dBackend::Cpu(Box::new(model))
+        } else {
+            match GpuBackend::try_init(model, size) {
+                Ok(gpu) => Live2dBackend::Gpu(Box::new(gpu)),
+                Err(Some(model)) => Live2dBackend::Cpu(model),
+                Err(None) => {
+                    let mut model = open_model().map_err(|_| "live2d_open_failed")?;
+                    model
+                        .apply_model_pose(&pose)
+                        .map_err(|_| "live2d_render_failed")?;
+                    Live2dBackend::Cpu(Box::new(model))
+                }
+            }
+        };
+
+        Ok(Self {
+            backend,
+            player,
+            state: AvatarState::Idle,
+            lip_sync: LipSync::default(),
+            framing_region,
+            frame: Frame {
+                width: size.width,
+                height: size.height,
+                pixels: vec![0; (size.width * size.height * 4) as usize],
+            },
+            dirty: true,
+        })
+    }
+
+    fn set_state(&mut self, state: AvatarState) -> bool {
+        if self.state == state {
+            return false;
+        }
+        self.state = state;
+        self.player.apply_state_preset(state);
+        false
+    }
+
+    fn set_lip_sync(&mut self, lip: LipSync) -> bool {
+        let clean = LipSync::new(lip.open, lip.form);
+        if self.lip_sync == clean {
+            return false;
+        }
+        self.lip_sync = clean;
+        self.player.set_lip_sync(clean);
+        false
+    }
+
+    fn advance(&mut self, elapsed: Duration) -> bool {
+        let (pose, _) = self.player.step(elapsed.as_secs_f32());
+        let changed = match &mut self.backend {
+            Live2dBackend::Gpu(gpu) => gpu.avatar.apply_model_pose(&pose).unwrap_or(false),
+            Live2dBackend::Cpu(cpu) => cpu.apply_model_pose(&pose).unwrap_or(false),
+        };
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    fn next_frame_due(&self) -> Option<Duration> {
+        self.player.is_animating().then_some(STEP_INTERVAL)
+    }
+
+    fn prepare_frame(&mut self) -> Option<&Frame> {
+        if self.dirty {
+            match &mut self.backend {
+                Live2dBackend::Gpu(gpu) => {
+                    if !gpu.render_into(self.framing_region, &mut self.frame) {
+                        return None;
+                    }
+                }
+                Live2dBackend::Cpu(cpu) => {
+                    let rendered = match self.framing_region {
+                        Some(region) => {
+                            cpu.render_region(self.frame.width, self.frame.height, region)
+                        }
+                        None => cpu.render(self.frame.width, self.frame.height),
+                    }
+                    .ok()?;
+                    self.frame = rendered;
+                }
+            }
+            self.dirty = false;
+        }
+        Some(&self.frame)
+    }
+}
+
+fn compute_live2d_framing(
+    model: &Live2dModel,
+    framing: Framing,
+    size: OutputSize,
+) -> Result<Option<CanvasRect>, &'static str> {
+    let (vertical_fraction, headroom_fraction) = match framing {
+        Framing::Full => return Ok(None),
+        Framing::Waist => (0.58_f32, 0.06_f32),
+        Framing::Bust => (0.36_f32, 0.08_f32),
+    };
+    let Some(bounds) = model.mesh_bounds().map_err(|_| "live2d_render_failed")? else {
+        return Ok(None);
+    };
+    let span_height = bounds.height * vertical_fraction;
+    let headroom = span_height * headroom_fraction;
+    let region_height = (span_height + headroom).max(1.0);
+    let target_aspect = size.width as f32 / size.height as f32;
+    let region_width = (region_height * target_aspect).max(1.0);
+    let center_x = bounds.x + bounds.width * 0.5;
+    Ok(Some(CanvasRect {
+        x: center_x - region_width * 0.5,
+        y: bounds.y - headroom,
+        width: region_width,
+        height: region_height,
+    }))
 }
 
 const MAX_SPRITE_PIXELS: u64 = 24 * 1024 * 1024;
@@ -167,18 +464,34 @@ fn sprite_pixels(path: &Path) -> Result<u64, &'static str> {
     Ok(u64::from(width) * u64::from(height))
 }
 
-fn draw_sprite(source: &Frame, output: &mut Frame) {
+fn draw_sprite(source: &Frame, output: &mut Frame, framing: Framing) {
     output.pixels.fill(0);
-    let scale = (output.width as f64 / source.width as f64)
-        .min(output.height as f64 / source.height as f64);
-    let width = ((source.width as f64 * scale).round() as u32).clamp(1, output.width);
-    let height = ((source.height as f64 * scale).round() as u32).clamp(1, output.height);
+    if source.width == 0 || source.height == 0 || output.width == 0 || output.height == 0 {
+        return;
+    }
+    let (crop_x, crop_y, crop_w, crop_h) = match framing {
+        Framing::Full => (0, 0, source.width, source.height),
+        Framing::Waist | Framing::Bust => {
+            let vertical_fraction = if framing == Framing::Bust { 0.36 } else { 0.58 };
+            let crop_h = ((f64::from(source.height) * vertical_fraction).round() as u32)
+                .clamp(1, source.height);
+            let target_w =
+                ((f64::from(crop_h) * f64::from(output.width) / f64::from(output.height)).round()
+                    as u32)
+                    .clamp(1, source.width);
+            let crop_x = (source.width - target_w) / 2;
+            (crop_x, 0, target_w, crop_h)
+        }
+    };
+    let scale = (output.width as f64 / crop_w as f64).min(output.height as f64 / crop_h as f64);
+    let width = ((crop_w as f64 * scale).round() as u32).clamp(1, output.width);
+    let height = ((crop_h as f64 * scale).round() as u32).clamp(1, output.height);
     let left = (output.width - width) / 2;
     let top = (output.height - height) / 2;
     for y in 0..height {
-        let source_y = y * source.height / height;
+        let source_y = crop_y + y * crop_h / height;
         for x in 0..width {
-            let source_x = x * source.width / width;
+            let source_x = crop_x + x * crop_w / width;
             let from = ((source_y * source.width + source_x) * 4) as usize;
             let to = (((y + top) * output.width + x + left) * 4) as usize;
             output.pixels[to..to + 4].copy_from_slice(&source.pixels[from..from + 4]);
@@ -242,4 +555,109 @@ fn trusted_core(requested: Option<&Path>) -> Result<PathBuf, &'static str> {
         return Err("cubism_core_mismatch");
     }
     Ok(configured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_banded_sprite(width: u32, height: u32) -> Frame {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            let row_px = if y < height / 3 {
+                [0, 0, 255, 255] // top third: red (BGRA)
+            } else if y < (height * 2) / 3 {
+                [0, 255, 0, 255] // middle third: green
+            } else {
+                [255, 0, 0, 255] // bottom third: blue
+            };
+            for _ in 0..width {
+                pixels.extend_from_slice(&row_px);
+            }
+        }
+        Frame {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn draw_sprite_applies_full_waist_and_bust_framing() {
+        let src = make_banded_sprite(100, 100);
+        let mut full = Frame {
+            width: 40,
+            height: 40,
+            pixels: vec![0; 40 * 40 * 4],
+        };
+        draw_sprite(&src, &mut full, Framing::Full);
+        assert_eq!(&full.pixels[0..4], &[0, 0, 255, 255]);
+        assert_eq!(
+            &full.pixels[(39 * 40) * 4..(39 * 40) * 4 + 4],
+            &[255, 0, 0, 255]
+        );
+
+        let mut waist = Frame {
+            width: 40,
+            height: 40,
+            pixels: vec![0; 40 * 40 * 4],
+        };
+        draw_sprite(&src, &mut waist, Framing::Waist);
+        assert_eq!(&waist.pixels[0..4], &[0, 0, 255, 255]);
+        // Bottom of Waist (58% of 100 = row 58) is in the middle green band, never blue.
+        assert_eq!(
+            &waist.pixels[(39 * 40) * 4..(39 * 40) * 4 + 4],
+            &[0, 255, 0, 255]
+        );
+
+        let mut bust = Frame {
+            width: 40,
+            height: 40,
+            pixels: vec![0; 40 * 40 * 4],
+        };
+        draw_sprite(&src, &mut bust, Framing::Bust);
+        assert_eq!(&bust.pixels[0..4], &[0, 0, 255, 255]);
+        // Bust crops 36% (rows 0..36); row 35 is in the middle green band or top red band (never blue).
+        assert!(
+            bust.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px != [255, 0, 0, 255])
+        );
+    }
+
+    #[test]
+    fn draw_sprite_centers_horizontally_when_bust_crops_square_sprite() {
+        // 100x100 sprite: center column (x in 40..60) is white, outer margins are black.
+        let mut pixels = vec![0; 100 * 100 * 4];
+        for y in 0..100 {
+            for x in 0..100 {
+                let idx = (y * 100 + x) * 4;
+                if (40..60).contains(&x) {
+                    pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let src = Frame {
+            width: 100,
+            height: 100,
+            pixels,
+        };
+        let mut bust = Frame {
+            width: 32,
+            height: 40,
+            pixels: vec![0; 32 * 40 * 4],
+        };
+        draw_sprite(&src, &mut bust, Framing::Bust);
+        // Center pixel must be white, outer edge pixel must be black.
+        let center_idx = (20 * 32 + 16) * 4;
+        assert_eq!(
+            &bust.pixels[center_idx..center_idx + 4],
+            &[255, 255, 255, 255]
+        );
+        assert_eq!(&bust.pixels[0..4], &[0, 0, 0, 255]);
+    }
 }

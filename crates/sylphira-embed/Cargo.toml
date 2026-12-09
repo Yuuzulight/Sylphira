@@ -7,10 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sylphira = { path = "../sylphira" }
-sylphira-live2d = { path = "../sylphira-live2d" }
+sylphira-live2d = { path = "../sylphira-live2d", features = ["gpu"] }
+wgpu = { version = "26.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
 
 [dev-dependencies]
 png = "0.18"

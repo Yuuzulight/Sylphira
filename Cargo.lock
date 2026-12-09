@@ -1458,10 +1458,12 @@ name = "sylphira-embed"
 version = "1.0.0"
 dependencies = [
  "png",
+ "pollster",
  "serde",
  "serde_json",
  "sylphira",
  "sylphira-live2d",
+ "wgpu",
 ]
 
 [[package]]
