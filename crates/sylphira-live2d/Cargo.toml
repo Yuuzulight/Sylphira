@@ -25,7 +25,7 @@ optional = true
 [dependencies.wgpu]
 version = "26.0.1"
 default-features = false
-features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"]
+features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"]
 optional = true
 
 [dependencies.pollster]
