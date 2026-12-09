@@ -9,10 +9,11 @@ friends, and react to what the character is doing and saying.
 I'm building it for Mana, my desktop companion, but it doesn't depend on her.
 Any app that wants an avatar should be able to use it.
 
-> **Status (1.0.0):** Static, PNGTuber, animated sprite (GIF/APNG/WebP), and
-> direct Live2D playback work today, including the standalone `sylphira-host`
-> desktop/OBS presenter with live tracking and 1080p60 GPU rendering. See
-> [roadmap](docs/roadmap.md) and [performance](docs/performance.md) for details.
+> **Status (1.0.0):** Static, PNGTuber, animated sprite (GIF/APNG/WebP),
+> direct Live2D, and pure-Rust VRM 0.x / 1.0 playback work today, including the
+> standalone `sylphira-host` desktop/OBS presenter with live tracking and
+> 1080p60 GPU rendering. See [roadmap](docs/roadmap.md) and
+> [performance](docs/performance.md) for details.
 
 ## What works today
 
@@ -30,15 +31,18 @@ All of it runs on the CPU. No GPU device, no window, no timer: the engine hands
 back a finished premultiplied BGRA frame and only says "redraw" when the
 picture actually changed. When nothing moves, it costs nothing.
 
-## Standalone Live2D host (`sylphira-host`)
+## Standalone Live2D & VRM host (`sylphira-host`)
 
-`sylphira-host` presents Live2D models directly on Sylphira's `wgpu` GPU
-renderer with transparent OBS capture, live UDP/cursor tracking, expressions,
-priority motions, pose groups, and fixed-step physics. Supply paths to a
-trusted local Cubism Core and a trusted model:
+`sylphira-host` presents Live2D and VRM 0.x/1.0 models directly on Sylphira's
+`wgpu` GPU renderer with transparent OBS capture, live UDP/cursor tracking,
+expressions, priority motions, pose groups, and fixed-step physics. Supply paths
+to a trusted local Cubism Core and `.model3.json` (for Live2D) or `--model`
+with a `.vrm` file (pure-Rust, no external runtime required):
 
 ```sh
-# Transparent frameless desktop/OBS window at 1080p
+# Transparent frameless desktop/OBS window at 1080p (VRM or Live2D)
+cargo run --release -p sylphira-host -- --model MODEL.vrm \
+  --transparent --borderless --always-on-top --size 1920x1080
 cargo run --release -p sylphira-host -- CORE MODEL.model3.json \
   --transparent --borderless --always-on-top --size 1920x1080
 

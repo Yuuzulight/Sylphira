@@ -5,6 +5,7 @@ members = [
     "crates/sylphira-ffi",
     "crates/sylphira-live2d",
     "crates/sylphira-host",
+    "crates/sylphira-vrm",
 ]
 resolver = "3"
 

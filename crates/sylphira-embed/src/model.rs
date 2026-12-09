@@ -7,6 +7,9 @@ use crate::wire::{Format, Framing};
 use crate::{MAX_DIMENSION, STEP_INTERVAL};
 use sylphira::{Avatar, AvatarState, Frame, LipSync, SpriteAvatar, StaticAvatar};
 use sylphira_live2d::{CanvasRect, Live2dModel, Live2dPlayer, LoadLimits, gpu::GpuAvatar};
+use sylphira_vrm::{
+    RigState, VrmFraming, VrmLoadLimits, VrmModel, VrmPlayer, gpu::GpuVrmAvatar, raster,
+};
 
 #[derive(Clone, Copy)]
 pub struct OutputSize {
@@ -38,6 +41,7 @@ enum RenderBackend {
         framing: Framing,
     },
     Live2d(Box<Live2dSession>),
+    Vrm(Box<VrmSession>),
 }
 
 impl RenderModel {
@@ -88,6 +92,20 @@ impl RenderModel {
                     extreme_limits,
                 )?))
             }
+            Format::Vrm => {
+                if requested_core.is_some() {
+                    return Err("unexpected_cubism_core");
+                }
+                if !model.is_file() || !has_suffix(&model, ".vrm") {
+                    return Err("invalid_vrm_path");
+                }
+                RenderBackend::Vrm(Box::new(VrmSession::open(
+                    &model,
+                    size,
+                    framing,
+                    extreme_limits,
+                )?))
+            }
         };
         Ok(Self { backend, size })
     }
@@ -96,6 +114,7 @@ impl RenderModel {
         match &mut self.backend {
             RenderBackend::Sprite { avatar, .. } => avatar.set_state(state),
             RenderBackend::Live2d(session) => session.set_state(state),
+            RenderBackend::Vrm(session) => session.set_state(state),
         }
     }
 
@@ -103,6 +122,7 @@ impl RenderModel {
         match &mut self.backend {
             RenderBackend::Sprite { avatar, .. } => avatar.set_lip_sync(lip),
             RenderBackend::Live2d(session) => session.set_lip_sync(lip),
+            RenderBackend::Vrm(session) => session.set_lip_sync(lip),
         }
     }
 
@@ -110,6 +130,7 @@ impl RenderModel {
         match &mut self.backend {
             RenderBackend::Sprite { avatar, .. } => avatar.advance(elapsed),
             RenderBackend::Live2d(session) => session.advance(elapsed),
+            RenderBackend::Vrm(session) => session.advance(elapsed),
         }
     }
 
@@ -117,6 +138,7 @@ impl RenderModel {
         match &self.backend {
             RenderBackend::Sprite { avatar, .. } => avatar.next_frame_due(),
             RenderBackend::Live2d(session) => session.next_frame_due(),
+            RenderBackend::Vrm(session) => session.next_frame_due(),
         }
     }
 
@@ -131,6 +153,7 @@ impl RenderModel {
                 frame
             }
             RenderBackend::Live2d(session) => session.prepare_frame()?,
+            RenderBackend::Vrm(session) => session.prepare_frame()?,
         };
         let valid = frame.width == self.size.width
             && frame.height == self.size.height
@@ -144,8 +167,7 @@ enum Live2dBackend {
     Cpu(Box<Live2dModel>),
 }
 
-struct GpuBackend {
-    avatar: GpuAvatar,
+struct GpuReadback {
     device: wgpu::Device,
     queue: wgpu::Queue,
     staging_buffer: wgpu::Buffer,
@@ -153,61 +175,32 @@ struct GpuBackend {
     padded_row_bytes: u32,
 }
 
-impl GpuBackend {
-    fn try_init(
-        model: Live2dModel,
-        size: OutputSize,
-    ) -> std::result::Result<Self, Option<Box<Live2dModel>>> {
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: None,
-                ..Default::default()
-            }))
-        else {
-            return Err(Some(Box::new(model)));
-        };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        else {
-            return Err(Some(Box::new(model)));
-        };
-        let Ok(avatar) = GpuAvatar::new(model, &device, &queue, size.width, size.height) else {
-            return Err(None);
-        };
+impl GpuReadback {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, size: OutputSize, label: &str) -> Self {
         let row_bytes = size.width * 4;
         let padded_row_bytes = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Live2D embed readback"),
+            label: Some(label),
             size: u64::from(padded_row_bytes) * u64::from(size.height),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Ok(Self {
-            avatar,
+        Self {
             device,
             queue,
             staging_buffer,
             row_bytes,
             padded_row_bytes,
-        })
+        }
     }
 
-    fn render_into(&mut self, region: Option<CanvasRect>, output: &mut Frame) -> bool {
-        let render_result = match region {
-            Some(region) => self.avatar.render_region(region),
-            None => self.avatar.render(),
-        };
-        if render_result.is_err() {
-            return false;
-        }
-        let texture = self.avatar.texture();
+    fn read_texture(&self, texture: &wgpu::Texture, output: &mut Frame) -> bool {
         let size = texture.size();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Live2D embed readback"),
+                label: Some("Embed texture readback"),
             });
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
@@ -256,6 +249,187 @@ impl GpuBackend {
         }
         self.staging_buffer.unmap();
         true
+    }
+}
+
+fn init_headless_wgpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        compatible_surface: None,
+        ..Default::default()
+    }))
+    .ok()?;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+}
+
+struct GpuBackend {
+    avatar: GpuAvatar,
+    readback: GpuReadback,
+}
+
+impl GpuBackend {
+    fn try_init(
+        model: Live2dModel,
+        size: OutputSize,
+    ) -> std::result::Result<Self, Option<Box<Live2dModel>>> {
+        let Some((device, queue)) = init_headless_wgpu() else {
+            return Err(Some(Box::new(model)));
+        };
+        let Ok(avatar) = GpuAvatar::new(model, &device, &queue, size.width, size.height) else {
+            return Err(None);
+        };
+        let readback = GpuReadback::new(device, queue, size, "Live2D embed readback");
+        Ok(Self { avatar, readback })
+    }
+
+    fn render_into(&mut self, region: Option<CanvasRect>, output: &mut Frame) -> bool {
+        let render_result = match region {
+            Some(region) => self.avatar.render_region(region),
+            None => self.avatar.render(),
+        };
+        if render_result.is_err() {
+            return false;
+        }
+        self.readback.read_texture(self.avatar.texture(), output)
+    }
+}
+
+enum VrmBackend {
+    Gpu {
+        avatar: Box<GpuVrmAvatar>,
+        readback: GpuReadback,
+    },
+    Cpu(Box<VrmModel>),
+}
+
+impl VrmBackend {
+    fn model(&self) -> &VrmModel {
+        match self {
+            Self::Gpu { avatar, .. } => avatar.model(),
+            Self::Cpu(model) => model,
+        }
+    }
+}
+
+struct VrmSession {
+    backend: VrmBackend,
+    rig: RigState,
+    player: VrmPlayer,
+    state: AvatarState,
+    lip_sync: LipSync,
+    framing: VrmFraming,
+    frame: Frame,
+    dirty: bool,
+}
+
+impl VrmSession {
+    fn open(
+        model_path: &Path,
+        size: OutputSize,
+        framing: Framing,
+        extreme_limits: bool,
+    ) -> Result<Self, &'static str> {
+        let limits = if extreme_limits {
+            VrmLoadLimits::extreme()
+        } else {
+            VrmLoadLimits::default()
+        };
+        let open_model = || VrmModel::open_with_limits(model_path, limits);
+        let model = open_model().map_err(|_| "vrm_open_failed")?;
+        let mut rig = RigState::new(&model);
+        let mut player = VrmPlayer::from_model(&model);
+        player.step(&model, &mut rig, 0.0);
+
+        let vrm_framing = match framing {
+            Framing::Full => VrmFraming::Full,
+            Framing::Waist => VrmFraming::Waist,
+            Framing::Bust => VrmFraming::Bust,
+        };
+
+        let use_cpu = std::env::var_os("SYLPHIRA_EMBED_BACKEND")
+            .is_some_and(|value| value.eq_ignore_ascii_case("cpu"));
+        let backend = if use_cpu {
+            VrmBackend::Cpu(Box::new(model))
+        } else if let Some((device, queue)) = init_headless_wgpu() {
+            match GpuVrmAvatar::new(model, &device, &queue, size.width, size.height) {
+                Ok(avatar) => VrmBackend::Gpu {
+                    avatar: Box::new(avatar),
+                    readback: GpuReadback::new(device, queue, size, "VRM embed readback"),
+                },
+                Err(_) => {
+                    let model = open_model().map_err(|_| "vrm_open_failed")?;
+                    VrmBackend::Cpu(Box::new(model))
+                }
+            }
+        } else {
+            VrmBackend::Cpu(Box::new(model))
+        };
+
+        Ok(Self {
+            backend,
+            rig,
+            player,
+            state: AvatarState::Idle,
+            lip_sync: LipSync::default(),
+            framing: vrm_framing,
+            frame: Frame {
+                width: size.width,
+                height: size.height,
+                pixels: vec![0; (size.width * size.height * 4) as usize],
+            },
+            dirty: true,
+        })
+    }
+
+    fn set_state(&mut self, state: AvatarState) -> bool {
+        if self.state == state {
+            return false;
+        }
+        self.state = state;
+        self.player.set_state(state);
+        false
+    }
+
+    fn set_lip_sync(&mut self, lip: LipSync) -> bool {
+        let clean = LipSync::new(lip.open, lip.form);
+        if self.lip_sync == clean {
+            return false;
+        }
+        self.lip_sync = clean;
+        self.player.set_lip_sync(clean);
+        false
+    }
+
+    fn advance(&mut self, elapsed: Duration) -> bool {
+        let model = self.backend.model();
+        self.player
+            .step(model, &mut self.rig, elapsed.as_secs_f32());
+        self.dirty = true;
+        true
+    }
+
+    fn next_frame_due(&self) -> Option<Duration> {
+        Some(STEP_INTERVAL)
+    }
+
+    fn prepare_frame(&mut self) -> Option<&Frame> {
+        if self.dirty {
+            match &mut self.backend {
+                VrmBackend::Gpu { avatar, readback } => {
+                    if avatar.render(&self.rig, self.framing).is_err() {
+                        return None;
+                    }
+                    if !readback.read_texture(avatar.texture(), &mut self.frame) {
+                        return None;
+                    }
+                }
+                VrmBackend::Cpu(model) => {
+                    raster::render_to_frame(model, &self.rig, self.framing, &mut self.frame);
+                }
+            }
+            self.dirty = false;
+        }
+        Some(&self.frame)
     }
 }
 

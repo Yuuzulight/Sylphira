@@ -45,6 +45,18 @@ pub struct HostOptions {
     pub mode: RunMode,
 }
 
+impl HostOptions {
+    pub fn is_vrm(&self) -> bool {
+        has_vrm_suffix(&self.model_path)
+    }
+}
+
+fn has_vrm_suffix(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().ends_with(".vrm"))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseOutcome {
     Help,
@@ -53,6 +65,11 @@ pub enum ParseOutcome {
 
 pub fn usage() -> &'static str {
     "usage: sylphira-host CORE MODEL.model3.json [OPTIONS]
+       sylphira-host --model MODEL.vrm [OPTIONS]
+
+Model Inputs:
+  --model PATH               Model path (.vrm or .model3.json)
+  --core PATH                Cubism Core shared library (Live2D only)
 
 Window & OBS Presentation:
   --transparent              Transparent desktop/OBS window
@@ -92,27 +109,21 @@ pub fn parse_args<I>(args: I) -> Result<ParseOutcome, String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut iter = args.into_iter();
-    let Some(first) = iter.next() else {
+    let mut iter = args.into_iter().peekable();
+    if iter.peek().is_none() {
         return Err(usage().to_owned());
-    };
-    if first == "--help" || first == "-h" {
-        return Ok(ParseOutcome::Help);
-    }
-    let Some(second) = iter.next() else {
-        return Err(usage().to_owned());
-    };
-    if second == "--help" || second == "-h" {
-        return Ok(ParseOutcome::Help);
     }
 
+    let mut positionals: Vec<OsString> = Vec::new();
+    let mut explicit_core: Option<PathBuf> = None;
+    let mut explicit_model: Option<PathBuf> = None;
     let mut transparent = false;
     let mut borderless = false;
     let mut always_on_top = false;
     let mut width = 1280_u32;
     let mut height = 720_u32;
     let mut chroma_key: Option<[u8; 3]> = None;
-    let mut caption = String::from("Sylphira Live2D Host");
+    let mut explicit_caption: Option<String> = None;
     let mut motion_path: Option<PathBuf> = None;
     let mut trigger_motion: Option<String> = None;
     let mut expression: Option<String> = None;
@@ -132,12 +143,24 @@ where
     let mut out_json: Option<PathBuf> = None;
     let mut dump_dir: Option<PathBuf> = None;
 
-    while let Some(flag) = iter.next() {
-        let Some(flag_str) = flag.to_str() else {
-            return Err("CLI flag is not valid UTF-8".to_owned());
+    while let Some(arg) = iter.next() {
+        let Some(arg_str) = arg.to_str() else {
+            if !arg.is_empty() {
+                positionals.push(arg);
+                continue;
+            }
+            return Err("CLI argument is not valid UTF-8".to_owned());
         };
-        match flag_str {
+        match arg_str {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--model" => {
+                let val = next_os(&mut iter, "--model")?;
+                explicit_model = Some(PathBuf::from(val));
+            }
+            "--core" => {
+                let val = next_os(&mut iter, "--core")?;
+                explicit_core = Some(PathBuf::from(val));
+            }
             "--transparent" => transparent = true,
             "--borderless" => borderless = true,
             "--always-on-top" => always_on_top = true,
@@ -156,7 +179,7 @@ where
                 chroma_key = Some(parse_rgb(&val)?);
             }
             "--caption" => {
-                caption = next_str(&mut iter, "--caption")?;
+                explicit_caption = Some(next_str(&mut iter, "--caption")?);
             }
             "--motion" => {
                 let val = next_os(&mut iter, "--motion")?;
@@ -241,11 +264,43 @@ where
                 let val = next_os(&mut iter, "--dump-sequence")?;
                 dump_dir = Some(PathBuf::from(val));
             }
-            other => {
+            other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'\n\n{}", usage()));
+            }
+            _ => {
+                positionals.push(arg);
             }
         }
     }
+
+    let (core_path, model_path) = match (explicit_core, explicit_model, positionals.len()) {
+        (None, Some(model), 0) if has_vrm_suffix(&model) => (PathBuf::new(), model),
+        (Some(core), Some(model), 0) if !has_vrm_suffix(&model) => (core, model),
+        (Some(_), Some(model), 0) if has_vrm_suffix(&model) => {
+            return Err("--core cannot be used with a .vrm model".to_owned());
+        }
+        (None, None, 1) => {
+            let model = PathBuf::from(&positionals[0]);
+            if has_vrm_suffix(&model) {
+                (PathBuf::new(), model)
+            } else {
+                return Err(usage().to_owned());
+            }
+        }
+        (None, None, 2) => (
+            PathBuf::from(&positionals[0]),
+            PathBuf::from(&positionals[1]),
+        ),
+        _ => return Err(usage().to_owned()),
+    };
+
+    let caption = explicit_caption.unwrap_or_else(|| {
+        if has_vrm_suffix(&model_path) {
+            String::from("Sylphira VRM Host")
+        } else {
+            String::from("Sylphira Live2D Host")
+        }
+    });
 
     if transparent && chroma_key.is_some() {
         return Err("--transparent and --chroma-key cannot be combined".to_owned());
@@ -266,8 +321,8 @@ where
     };
 
     Ok(ParseOutcome::Run(Box::new(HostOptions {
-        core_path: PathBuf::from(first),
-        model_path: PathBuf::from(second),
+        core_path,
+        model_path,
         transparent,
         borderless,
         always_on_top,
@@ -573,6 +628,26 @@ mod tests {
             ]))
             .is_err()
         );
+
+        let vrm = parse_args(os(&[
+            "--model",
+            "avatar.vrm",
+            "--transparent",
+            "--msaa",
+            "4",
+            "--headless-benchmark",
+            "60",
+        ]))
+        .unwrap();
+        let ParseOutcome::Run(vrm_opts) = vrm else {
+            panic!("expected Run outcome for VRM");
+        };
+        assert!(vrm_opts.is_vrm());
+        assert_eq!(vrm_opts.model_path, PathBuf::from("avatar.vrm"));
+        assert!(vrm_opts.core_path.as_os_str().is_empty());
+        assert!(vrm_opts.transparent);
+        assert_eq!(vrm_opts.msaa_samples, 4);
+        assert!(parse_args(os(&["--model", "avatar.vrm", "--core", "Core.dll"])).is_err());
     }
 
     #[test]

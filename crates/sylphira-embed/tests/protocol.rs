@@ -105,6 +105,115 @@ impl FixtureDir {
         path
     }
 
+    fn vrm_glb(&self, name: &str) -> PathBuf {
+        let mut bin = Vec::new();
+        // 3 positions forming a tall triangle facing -Z (VRM0 authored forward)
+        for p in [[0.4f32, 0.2, 0.0], [-0.4, 0.2, 0.0], [0.0, 1.6, 0.0]] {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // 3 normals facing -Z in VRM0 authored space (normalized to +Z by loader)
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for f in [0.0f32, 0.0, -1.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // 3 JOINTS_0 (u8x4)
+        let joints_off = bin.len();
+        for _ in 0..3 {
+            bin.extend_from_slice(&[0u8, 0, 0, 0]);
+        }
+        // 3 WEIGHTS_0 (f32x4)
+        let weights_off = bin.len();
+        for _ in 0..3 {
+            for f in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // 1 inverseBindMatrix (identity f32x16)
+        let ibm_off = bin.len();
+        let ident: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for f in ident {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // Morph target 0 POSITION delta
+        let morph_off = bin.len();
+        for p in [[0.0f32, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.1, 0.0]] {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json_str = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": {norm_off}, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": {joints_off}, "byteLength": 12}},
+                    {{"buffer": 0, "byteOffset": {weights_off}, "byteLength": 48}},
+                    {{"buffer": 0, "byteOffset": {ibm_off}, "byteLength": 64}},
+                    {{"buffer": 0, "byteOffset": {morph_off}, "byteLength": 36}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"}},
+                    {{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"}},
+                    {{"bufferView": 4, "componentType": 5126, "count": 1, "type": "MAT4"}},
+                    {{"bufferView": 5, "componentType": 5126, "count": 3, "type": "VEC3"}}
+                ],
+                "materials": [{{"pbrMetallicRoughness": {{"baseColorFactor": [0.9, 0.3, 0.2, 1.0]}}}}],
+                "meshes": [{{"primitives": [{{
+                    "attributes": {{"POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3}},
+                    "material": 0,
+                    "targets": [{{"POSITION": 5}}]
+                }}]}}],
+                "skins": [{{"joints": [0], "inverseBindMatrices": 4}}],
+                "nodes": [
+                    {{"name": "hips", "translation": [0, 0.8, 0], "children": [1]}},
+                    {{"name": "head", "translation": [0, 0.6, 0]}},
+                    {{"name": "mesh", "mesh": 0, "skin": 0}}
+                ],
+                "scenes": [{{"nodes": [0, 2]}}],
+                "extensions": {{"VRM": {{
+                    "specVersion": "0.0",
+                    "humanoid": {{"humanBones": [{{"bone": "hips", "node": 0}}, {{"bone": "head", "node": 1}}]}},
+                    "blendShapeMaster": {{"blendShapeGroups": [
+                        {{"name": "A", "presetName": "a", "binds": [{{"mesh": 0, "index": 0, "weight": 100}}]}}
+                    ]}}
+                }}}}
+            }}"#,
+            bin.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        let path = self.0.join(name);
+        fs::write(&path, &glb).unwrap();
+        path
+    }
+
     fn banded_png(&self, name: &str, width: u32, height: u32) -> PathBuf {
         let path = self.0.join(name);
         let mut encoder = png::Encoder::new(File::create(&path).unwrap(), width, height);
@@ -152,7 +261,10 @@ fn static_avatar_presents_fixed_transparent_premultiplied_bgra_frames() {
     let fixtures = FixtureDir::create();
     let png = fixtures.png("one.png", [128, 64, 32, 128]);
     let mut protocol = Protocol::start();
-    assert_eq!(protocol.hello()["formats"], json!(["sprite", "live2d"]));
+    assert_eq!(
+        protocol.hello()["formats"],
+        json!(["sprite", "live2d", "vrm"])
+    );
     let (header, pixels) = protocol.exchange(open("sprite", &png, 2, 3));
     assert_eq!(
         header,
@@ -435,6 +547,81 @@ fn renders_user_supplied_live2d_model_through_stdio() {
     thread::sleep(Duration::from_millis(60));
     let (header, _) = protocol.exchange(json!({"type":"update","state":"talking","open":0.75}));
     assert_eq!(header["ok"], true, "{header}");
+    assert_eq!(protocol.exchange(json!({"type":"close"})).0["ok"], true);
+    assert!(protocol.child.wait().unwrap().success());
+}
+
+#[test]
+fn vrm_supports_open_framing_updates_and_rejects_invalid_inputs() {
+    let fixtures = FixtureDir::create();
+    let vrm = fixtures.vrm_glb("avatar.vrm");
+    let not_vrm = fixtures.png("not_vrm.png", [255, 0, 0, 255]);
+
+    // Rejects unexpected cubismCorePath for VRM.
+    let mut bad_core = Protocol::start();
+    bad_core.hello();
+    let mut req = open("vrm", &vrm, 64, 64);
+    req["cubismCorePath"] = json!(not_vrm);
+    assert_eq!(bad_core.exchange(req).0["error"], "unexpected_cubism_core");
+
+    // Rejects non-.vrm path.
+    let mut bad_ext = Protocol::start();
+    bad_ext.hello();
+    assert_eq!(
+        bad_ext.exchange(open("vrm", &not_vrm, 64, 64)).0["error"],
+        "invalid_vrm_path"
+    );
+
+    // Open with full, waist, bust and perform update with state/open/form.
+    for framing in ["full", "waist", "bust"] {
+        let mut proto = Protocol::start();
+        proto.hello();
+        let (header, pixels) = proto.exchange(json!({
+            "type": "open",
+            "version": 1,
+            "format": "vrm",
+            "modelPath": vrm,
+            "width": 64,
+            "height": 64,
+            "framing": framing
+        }));
+        assert_eq!(header["ok"], true, "{header}");
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+        assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        thread::sleep(Duration::from_millis(50));
+        let (u_header, u_pixels) = proto.exchange(json!({
+            "type": "update",
+            "state": "talking",
+            "open": 0.85,
+            "form": 0.25
+        }));
+        assert_eq!(u_header["ok"], true, "{u_header}");
+        assert_eq!(u_pixels.len(), 64 * 64 * 4);
+        assert_eq!(proto.exchange(json!({"type": "close"})).0["ok"], true);
+        assert!(proto.child.wait().unwrap().success());
+    }
+}
+
+#[test]
+#[ignore = "requires a local VRM model via SYLPHIRA_TEST_VRM_MODEL"]
+fn renders_user_supplied_vrm_model_through_stdio() {
+    let model = PathBuf::from(std::env::var_os("SYLPHIRA_TEST_VRM_MODEL").unwrap());
+    let mut protocol = Protocol::start();
+    protocol.hello();
+
+    let (header, pixels) = protocol.exchange(open("vrm", &model, 320, 320));
+    assert_eq!(header["ok"], true, "{header}");
+    assert_eq!(pixels.len(), 320 * 320 * 4);
+    let (bgra_pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(bgra_pixels.iter().any(|pixel| pixel[3] > 0));
+
+    thread::sleep(Duration::from_millis(60));
+    let (header, pixels) =
+        protocol.exchange(json!({"type":"update","state":"talking","open":0.85,"form":0.2}));
+    assert_eq!(header["ok"], true, "{header}");
+    assert_eq!(pixels.len(), 320 * 320 * 4);
     assert_eq!(protocol.exchange(json!({"type":"close"})).0["ok"], true);
     assert!(protocol.child.wait().unwrap().success());
 }
