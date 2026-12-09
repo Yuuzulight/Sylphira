@@ -123,6 +123,10 @@ cargo bench          # prints real timings, see docs/performance.md
 
 Rust 1.88 or newer.
 
+Desktop applications such as Mana can use [`sylphira-embed`](docs/embed-protocol.md)
+to display Live2D and sprite avatars inline. The renderer runs as a local
+child process and uses a separately installed Cubism Core for Live2D.
+
 ## Docs
 
 - [Architecture](docs/architecture.md)

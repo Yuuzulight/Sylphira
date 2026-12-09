@@ -12,8 +12,8 @@ use crate::core::Model;
 use crate::raster::Texture as Atlas;
 use crate::scene::{INVERTED_MASK_FLAG, Mesh, Point, RenderItem, RenderPlan, Scene};
 use crate::{
-    DisplayInfo, Error, HitArea, Live2dModel, ModelGroup, ModelMetadata, ModelUserData, MotionInfo,
-    Result, VtubeConfig, animation, physics, pose,
+    CanvasRect, DisplayInfo, Error, HitArea, Live2dModel, ModelGroup, ModelMetadata, ModelUserData,
+    MotionInfo, RegionTransform, Result, VtubeConfig, animation, physics, pose,
 };
 
 pub const OUTPUT_FORMAT: TextureFormat = TextureFormat::Bgra8Unorm;
@@ -349,19 +349,26 @@ impl GpuAvatar {
     /// the same queue immediately, in order, without waiting on the CPU.
     pub fn render(&mut self) -> Result<SubmissionIndex> {
         let canvas = self.model.canvas()?;
-        let scene = self.model.scene()?;
-        let width = self.renderer.target.size.width as f32;
-        let height = self.renderer.target.size.height as f32;
-        let scale = (width / canvas.size.x).min(height / canvas.size.y);
-        let unit = canvas.pixels_per_unit * scale;
-        let origin_x = (canvas.origin.x - canvas.size.x * 0.5) * scale;
-        let origin_y = (canvas.size.y * 0.5 - canvas.origin.y) * scale;
-        self.renderer.render_scene(&scene, |p| {
-            [
-                (origin_x + p.x * unit) * 2.0 / width,
-                (origin_y + p.y * unit) * 2.0 / height,
-            ]
+        self.render_region(CanvasRect {
+            x: 0.0,
+            y: 0.0,
+            width: canvas.size.x,
+            height: canvas.size.y,
         })
+    }
+
+    /// Submits the current pose cropped/zoomed to `region` (in model canvas
+    /// pixel space, top-left origin), fitted aspect-preserving into the GPU target.
+    pub fn render_region(&mut self, region: CanvasRect) -> Result<SubmissionIndex> {
+        let canvas = self.model.canvas()?;
+        let transform = RegionTransform::new(
+            &canvas,
+            region,
+            self.renderer.target.size.width,
+            self.renderer.target.size.height,
+        )?;
+        let scene = self.model.scene()?;
+        self.renderer.render_scene(&scene, |p| transform.to_ndc(p))
     }
 }
 
@@ -1995,6 +2002,124 @@ mod tests {
                     "msaa={samples} offscreen byte {i}: cpu={c} gpu={g}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cpu_and_gpu_render_region_match_full_and_zoomed_subregion() {
+        let Some((device, queue)) = gpu_context() else {
+            return;
+        };
+        let canvas = crate::core::Canvas {
+            size: Point { x: 8.0, y: 8.0 },
+            origin: Point { x: 4.0, y: 4.0 },
+            pixels_per_unit: 4.0,
+        };
+        // Quad covering top-left quadrant of canvas: model [-1..0] x [0..1] -> canvas [0..4] x [0..4].
+        let tl_pos = [
+            Point { x: -1.0, y: 1.0 },
+            Point { x: 0.0, y: 1.0 },
+            Point { x: 0.0, y: 0.0 },
+            Point { x: -1.0, y: 0.0 },
+        ];
+        // Quad covering bottom-right quadrant: model [0..1] x [-1..0] -> canvas [4..8] x [4..8].
+        let br_pos = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 1.0, y: -1.0 },
+            Point { x: 0.0, y: -1.0 },
+        ];
+        let uv = [
+            Point { x: 0.0, y: 1.0 },
+            Point { x: 1.0, y: 1.0 },
+            Point { x: 1.0, y: 0.0 },
+            Point { x: 0.0, y: 0.0 },
+        ];
+        let idx = [0u16, 2, 1, 0, 3, 2];
+        let textures = [
+            solid_atlas(220, 60, 40, 255),
+            solid_atlas(40, 120, 230, 255),
+        ];
+        let scene = Scene {
+            meshes: vec![
+                Mesh {
+                    order: 0,
+                    flags: 0,
+                    visible: true,
+                    texture: 0,
+                    opacity: 1.0,
+                    positions: &tl_pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: None,
+                },
+                Mesh {
+                    order: 1,
+                    flags: 0,
+                    visible: true,
+                    texture: 1,
+                    opacity: 1.0,
+                    positions: &br_pos,
+                    uvs: &uv,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: ColorBlendMode::Normal,
+                    parent_part: None,
+                },
+            ],
+            offscreens: Vec::new(),
+            part_parents: Vec::new(),
+            part_offscreens: Vec::new(),
+        };
+        let mut renderer = Renderer::new(&textures, &device, &queue, 8, 8).unwrap();
+
+        // Full canvas: top-left is red (BGRA [40, 60, 220, 255]), bottom-right is blue ([230, 120, 40, 255]).
+        let full = CanvasRect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            height: 8.0,
+        };
+        let full_tf = RegionTransform::new(&canvas, full, 8, 8).unwrap();
+        let cpu_full =
+            crate::raster::render_with_transform(&scene, &textures, 8, 8, full_tf).unwrap();
+        let sub = renderer
+            .render_scene(&scene, |p| full_tf.to_ndc(p))
+            .unwrap();
+        device.poll(PollType::wait_for(sub)).unwrap();
+        let gpu_full = readback_bgra(&device, &queue, renderer.texture());
+        assert_eq!(cpu_full.pixels, gpu_full);
+        assert_eq!(&cpu_full.pixels[0..4], &[40, 60, 220, 255]);
+        assert_eq!(
+            &cpu_full.pixels[(7 * 8 + 7) * 4..(7 * 8 + 7) * 4 + 4],
+            &[230, 120, 40, 255]
+        );
+
+        // Zoomed sub-region covering only top-left quadrant [0..4] x [0..4] rendered to 8x8.
+        let zoom = CanvasRect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        let zoom_tf = RegionTransform::new(&canvas, zoom, 8, 8).unwrap();
+        let cpu_zoom =
+            crate::raster::render_with_transform(&scene, &textures, 8, 8, zoom_tf).unwrap();
+        let sub = renderer
+            .render_scene(&scene, |p| zoom_tf.to_ndc(p))
+            .unwrap();
+        device.poll(PollType::wait_for(sub)).unwrap();
+        let gpu_zoom = readback_bgra(&device, &queue, renderer.texture());
+        assert_eq!(cpu_zoom.pixels, gpu_zoom);
+        // Every pixel of the zoomed frame must be solid red (no blue quadrant visible).
+        for px in cpu_zoom.pixels.as_chunks::<4>().0 {
+            assert_eq!(px, &[40, 60, 220, 255]);
         }
     }
 }

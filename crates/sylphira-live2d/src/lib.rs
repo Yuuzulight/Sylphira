@@ -37,6 +37,89 @@ use sylphira::Frame;
 
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 
+/// A rectangle in model canvas pixel space (top-left origin, matching `Canvas::size`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RegionTransform {
+    unit: f32,
+    pixel_origin: scene::Point,
+    #[cfg(feature = "gpu")]
+    ndc_origin: scene::Point,
+    #[cfg(feature = "gpu")]
+    inv_half_width: f32,
+    #[cfg(feature = "gpu")]
+    inv_half_height: f32,
+}
+
+impl RegionTransform {
+    pub(crate) fn new(
+        canvas: &core::Canvas,
+        region: CanvasRect,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Self> {
+        if !(1..=4096).contains(&target_width) || !(1..=4096).contains(&target_height) {
+            return Err(Error::Invalid("output dimensions must be in 1..=4096"));
+        }
+        if !region.x.is_finite()
+            || !region.y.is_finite()
+            || !region.width.is_finite()
+            || region.width <= 0.0
+            || !region.height.is_finite()
+            || region.height <= 0.0
+        {
+            return Err(Error::Invalid(
+                "canvas region must be finite with positive dimensions",
+            ));
+        }
+        let width = target_width as f32;
+        let height = target_height as f32;
+        let scale = (width / region.width).min(height / region.height);
+        let unit = canvas.pixels_per_unit * scale;
+        let pixel_origin = scene::Point {
+            x: (width - region.width * scale) * 0.5 + (canvas.origin.x - region.x) * scale,
+            y: (height - region.height * scale) * 0.5 + (canvas.origin.y - region.y) * scale,
+        };
+        #[cfg(feature = "gpu")]
+        let ndc_origin = scene::Point {
+            x: (canvas.origin.x - (region.x + region.width * 0.5)) * scale,
+            y: (region.y + region.height * 0.5 - canvas.origin.y) * scale,
+        };
+        Ok(Self {
+            unit,
+            pixel_origin,
+            #[cfg(feature = "gpu")]
+            ndc_origin,
+            #[cfg(feature = "gpu")]
+            inv_half_width: 2.0 / width,
+            #[cfg(feature = "gpu")]
+            inv_half_height: 2.0 / height,
+        })
+    }
+
+    pub(crate) fn to_pixel(self, point: scene::Point) -> scene::Point {
+        scene::Point {
+            x: self.pixel_origin.x + point.x * self.unit,
+            y: self.pixel_origin.y - point.y * self.unit,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn to_ndc(self, point: scene::Point) -> [f32; 2] {
+        [
+            (self.ndc_origin.x + point.x * self.unit) * self.inv_half_width,
+            (self.ndc_origin.y + point.y * self.unit) * self.inv_half_height,
+        ]
+    }
+}
+
 /// Configurable resource limits when loading a Live2D model and its assets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadLimits {
@@ -771,13 +854,116 @@ impl Live2dModel {
             .set_parameters(pose.iter().map(|(name, &value)| (name.as_str(), value)))
     }
 
+    /// Returns the model's canvas dimensions `(width, height)` in canvas pixel units.
+    pub fn canvas_size(&self) -> Result<(f32, f32)> {
+        let canvas = self.model.canvas()?;
+        Ok((canvas.size.x, canvas.size.y))
+    }
+
+    /// Computes the tight bounding box of all currently visible meshes in canvas
+    /// pixel space (`[0..canvas_width] x [0..canvas_height]`, top-left origin).
+    pub fn mesh_bounds(&self) -> Result<Option<CanvasRect>> {
+        let canvas = self.model.canvas()?;
+        let scene = self.model.scene()?;
+        let plan = scene.render_plan()?;
+        Ok(mesh_bounds_for_plan(&canvas, &scene, &plan))
+    }
+
     /// Renders the current pose to a transparent premultiplied BGRA frame.
     pub fn render(&self, width: u32, height: u32) -> Result<Frame> {
-        if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
-            return Err(Error::Invalid("output dimensions must be in 1..=4096"));
-        }
-        raster::render(&self.model, &self.textures, width, height)
+        let canvas = self.model.canvas()?;
+        self.render_region(
+            width,
+            height,
+            CanvasRect {
+                x: 0.0,
+                y: 0.0,
+                width: canvas.size.x,
+                height: canvas.size.y,
+            },
+        )
     }
+
+    /// Renders `region` (in model canvas pixel space, top-left origin), fitted
+    /// aspect-preserving into `width x height` as a transparent premultiplied BGRA frame.
+    pub fn render_region(&self, width: u32, height: u32, region: CanvasRect) -> Result<Frame> {
+        let canvas = self.model.canvas()?;
+        let transform = RegionTransform::new(&canvas, region, width, height)?;
+        let scene = self.model.scene()?;
+        raster::render_with_transform(&scene, &self.textures, width, height, transform)
+    }
+}
+
+fn mesh_bounds_for_plan(
+    canvas: &core::Canvas,
+    scene: &scene::Scene<'_>,
+    plan: &scene::RenderPlan,
+) -> Option<CanvasRect> {
+    fn visit_items(
+        items: &[scene::RenderItem],
+        canvas: &core::Canvas,
+        scene: &scene::Scene<'_>,
+        plan: &scene::RenderPlan,
+        bounds: &mut (f32, f32, f32, f32),
+    ) {
+        for &item in items {
+            match item {
+                scene::RenderItem::Drawable(index) => {
+                    let mesh = &scene.meshes[index];
+                    for &vertex_idx in mesh.indices {
+                        let Some(point) = mesh.positions.get(usize::from(vertex_idx)) else {
+                            continue;
+                        };
+                        if !point.x.is_finite() || !point.y.is_finite() {
+                            continue;
+                        }
+                        let cx = canvas.origin.x + point.x * canvas.pixels_per_unit;
+                        let cy = canvas.origin.y - point.y * canvas.pixels_per_unit;
+                        bounds.0 = bounds.0.min(cx);
+                        bounds.1 = bounds.1.min(cy);
+                        bounds.2 = bounds.2.max(cx);
+                        bounds.3 = bounds.3.max(cy);
+                    }
+                }
+                scene::RenderItem::Offscreen(offscreen_index) => {
+                    visit_items(
+                        &plan.offscreens[offscreen_index],
+                        canvas,
+                        scene,
+                        plan,
+                        bounds,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut bounds = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    visit_items(&plan.root, canvas, scene, plan, &mut bounds);
+    let (min_x, min_y, max_x, max_y) = bounds;
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let min_x = min_x.clamp(0.0, canvas.size.x);
+    let min_y = min_y.clamp(0.0, canvas.size.y);
+    let max_x = max_x.clamp(0.0, canvas.size.x);
+    let max_y = max_y.clamp(0.0, canvas.size.y);
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(CanvasRect {
+        x: min_x,
+        y: min_y,
+        width,
+        height,
+    })
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -1053,5 +1239,142 @@ mod tests {
         assert!(matches!(past_tex_check, Err(Error::Io(_))));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_transform_maps_full_canvas_and_zoomed_subregion_consistently() {
+        let canvas = core::Canvas {
+            size: scene::Point { x: 200.0, y: 100.0 },
+            origin: scene::Point { x: 100.0, y: 50.0 },
+            pixels_per_unit: 50.0,
+        };
+        let full = CanvasRect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        // Reject invalid target sizes and invalid regions.
+        assert!(RegionTransform::new(&canvas, full, 0, 100).is_err());
+        assert!(RegionTransform::new(&canvas, full, 4097, 100).is_err());
+        assert!(
+            RegionTransform::new(
+                &canvas,
+                CanvasRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 10.0,
+                },
+                100,
+                100,
+            )
+            .is_err()
+        );
+        assert!(
+            RegionTransform::new(
+                &canvas,
+                CanvasRect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                100,
+                100,
+            )
+            .is_err()
+        );
+
+        // Full canvas fitted into 100x100: scale=0.5, pad_x=0, pad_y=25.
+        let t_full = RegionTransform::new(&canvas, full, 100, 100).unwrap();
+        // Top-left of canvas (model (-2, +1)) -> pixel (0, 25).
+        let top_left = t_full.to_pixel(scene::Point { x: -2.0, y: 1.0 });
+        assert!((top_left.x - 0.0).abs() < 1e-4);
+        assert!((top_left.y - 25.0).abs() < 1e-4);
+        // Bottom-right of canvas (model (+2, -1)) -> pixel (100, 75).
+        let bottom_right = t_full.to_pixel(scene::Point { x: 2.0, y: -1.0 });
+        assert!((bottom_right.x - 100.0).abs() < 1e-4);
+        assert!((bottom_right.y - 75.0).abs() < 1e-4);
+
+        // Zoom into upper-right quadrant [100..200] x [0..50] into 100x50: scale=1.0.
+        let sub = CanvasRect {
+            x: 100.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let t_sub = RegionTransform::new(&canvas, sub, 100, 50).unwrap();
+        let center_canvas = t_sub.to_pixel(scene::Point { x: 0.0, y: 1.0 });
+        assert!((center_canvas.x - 0.0).abs() < 1e-4);
+        assert!((center_canvas.y - 0.0).abs() < 1e-4);
+        let right_mid = t_sub.to_pixel(scene::Point { x: 2.0, y: 0.0 });
+        assert!((right_mid.x - 100.0).abs() < 1e-4);
+        assert!((right_mid.y - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mesh_bounds_computes_visible_canvas_aabb_and_skips_hidden_meshes() {
+        let canvas = core::Canvas {
+            size: scene::Point { x: 200.0, y: 200.0 },
+            origin: scene::Point { x: 100.0, y: 100.0 },
+            pixels_per_unit: 100.0,
+        };
+        // Visible triangle: x in [-0.5, 0.5] -> canvas [50, 150]; y in [0.2, 0.8] -> canvas [20, 80].
+        let vis_pos = [
+            scene::Point { x: -0.5, y: 0.8 },
+            scene::Point { x: 0.5, y: 0.2 },
+            scene::Point { x: 0.0, y: 0.5 },
+        ];
+        // Hidden mesh covering full canvas: must be ignored.
+        let hid_pos = [
+            scene::Point { x: -1.0, y: 1.0 },
+            scene::Point { x: 1.0, y: -1.0 },
+            scene::Point { x: 1.0, y: 1.0 },
+        ];
+        let idx = [0u16, 1, 2];
+        let scene = scene::Scene {
+            meshes: vec![
+                scene::Mesh {
+                    order: 0,
+                    flags: 0,
+                    visible: true,
+                    texture: 0,
+                    opacity: 1.0,
+                    positions: &vis_pos,
+                    uvs: &vis_pos,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: scene::ColorBlendMode::Normal,
+                    parent_part: None,
+                },
+                scene::Mesh {
+                    order: 1,
+                    flags: 0,
+                    visible: false,
+                    texture: 0,
+                    opacity: 1.0,
+                    positions: &hid_pos,
+                    uvs: &hid_pos,
+                    indices: &idx,
+                    masks: &[],
+                    multiply: [1.0; 4],
+                    screen: [0.0; 4],
+                    blend: scene::ColorBlendMode::Normal,
+                    parent_part: None,
+                },
+            ],
+            offscreens: Vec::new(),
+            part_parents: Vec::new(),
+            part_offscreens: Vec::new(),
+        };
+        let plan = scene.render_plan().unwrap();
+        let bounds = mesh_bounds_for_plan(&canvas, &scene, &plan).unwrap();
+        assert!((bounds.x - 50.0).abs() < 1e-4);
+        assert!((bounds.y - 20.0).abs() < 1e-4);
+        assert!((bounds.width - 100.0).abs() < 1e-4);
+        assert!((bounds.height - 60.0).abs() < 1e-4);
     }
 }

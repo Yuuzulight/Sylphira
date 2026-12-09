@@ -2014,6 +2014,80 @@ impl Live2dPlayer {
         };
     }
 
+    /// Applies the authored motion group, expression, breath, and look-at presets for `state`.
+    pub fn apply_state_preset(&mut self, state: AvatarState) {
+        // Match motion group by state name if present on the model.
+        let target_group = self
+            .motion
+            .motion_groups()
+            .into_iter()
+            .find(|g| g.eq_ignore_ascii_case(state.name()))
+            .map(str::to_owned);
+        if let Some(group) = target_group {
+            self.start_motion(&group, 0, MotionPriority::Normal);
+        }
+
+        // Match expression by state name if present, else restore neutral for calm states.
+        let target_exp = self
+            .expression
+            .expression_names()
+            .into_iter()
+            .find(|n| n.eq_ignore_ascii_case(state.name()))
+            .map(str::to_owned);
+        if let Some(name) = target_exp {
+            self.set_expression(&name);
+        } else if matches!(
+            state,
+            AvatarState::Idle | AvatarState::Listening | AvatarState::Waiting
+        ) {
+            self.clear_expression();
+        }
+
+        // Tune procedural breath and gaze presets per AvatarState.
+        match state {
+            AvatarState::Idle => {
+                self.breath.set_weight(1.0);
+                self.look_at.set_target(0.0, 0.0);
+            }
+            AvatarState::Talking | AvatarState::Done => {
+                self.breath.set_weight(1.0);
+                self.look_at.set_target(0.0, 0.05);
+            }
+            AvatarState::Excited => {
+                self.breath.set_weight(1.25);
+                self.look_at.set_target(0.0, 0.12);
+            }
+            AvatarState::Sad => {
+                self.breath.set_weight(0.75);
+                self.look_at.set_target(0.0, -0.25);
+            }
+            AvatarState::Angry | AvatarState::Disgusted => {
+                self.breath.set_weight(1.1);
+                self.look_at.set_target(0.0, -0.05);
+            }
+            AvatarState::Thinking => {
+                self.breath.set_weight(0.9);
+                self.look_at.set_target(0.25, 0.25);
+            }
+            AvatarState::Working => {
+                self.breath.set_weight(0.9);
+                self.look_at.set_target(0.0, -0.15);
+            }
+            AvatarState::Waiting => {
+                self.breath.set_weight(0.85);
+                self.look_at.set_target(0.1, 0.0);
+            }
+            AvatarState::Dreaming => {
+                self.breath.set_weight(0.6);
+                self.look_at.set_target(0.0, -0.1);
+            }
+            AvatarState::Listening => {
+                self.breath.set_weight(0.95);
+                self.look_at.set_target(0.0, 0.08);
+            }
+        }
+    }
+
     /// Evaluates one frame using the 10-step Cubism evaluation order.
     pub fn step(&mut self, dt_seconds: f32) -> (ModelPose, Vec<MotionEvent>) {
         let dt = clean_dt(dt_seconds);
@@ -2191,81 +2265,6 @@ impl Live2dAvatar {
         }
         Ok(())
     }
-
-    fn apply_state_preset(&mut self, state: AvatarState) {
-        // Match motion group by state name if present on the model.
-        let target_group = self
-            .player
-            .motion
-            .motion_groups()
-            .into_iter()
-            .find(|g| g.eq_ignore_ascii_case(state.name()))
-            .map(str::to_owned);
-        if let Some(group) = target_group {
-            self.player.start_motion(&group, 0, MotionPriority::Normal);
-        }
-
-        // Match expression by state name if present, else restore neutral for calm states.
-        let target_exp = self
-            .player
-            .expression
-            .expression_names()
-            .into_iter()
-            .find(|n| n.eq_ignore_ascii_case(state.name()))
-            .map(str::to_owned);
-        if let Some(name) = target_exp {
-            self.player.set_expression(&name);
-        } else if matches!(
-            state,
-            AvatarState::Idle | AvatarState::Listening | AvatarState::Waiting
-        ) {
-            self.player.clear_expression();
-        }
-
-        // Tune procedural breath and gaze presets per AvatarState.
-        match state {
-            AvatarState::Idle => {
-                self.player.breath.set_weight(1.0);
-                self.player.look_at.set_target(0.0, 0.0);
-            }
-            AvatarState::Talking | AvatarState::Done => {
-                self.player.breath.set_weight(1.0);
-                self.player.look_at.set_target(0.0, 0.05);
-            }
-            AvatarState::Excited => {
-                self.player.breath.set_weight(1.25);
-                self.player.look_at.set_target(0.0, 0.12);
-            }
-            AvatarState::Sad => {
-                self.player.breath.set_weight(0.75);
-                self.player.look_at.set_target(0.0, -0.25);
-            }
-            AvatarState::Angry | AvatarState::Disgusted => {
-                self.player.breath.set_weight(1.1);
-                self.player.look_at.set_target(0.0, -0.05);
-            }
-            AvatarState::Thinking => {
-                self.player.breath.set_weight(0.9);
-                self.player.look_at.set_target(0.25, 0.25);
-            }
-            AvatarState::Working => {
-                self.player.breath.set_weight(0.9);
-                self.player.look_at.set_target(0.0, -0.15);
-            }
-            AvatarState::Waiting => {
-                self.player.breath.set_weight(0.85);
-                self.player.look_at.set_target(0.1, 0.0);
-            }
-            AvatarState::Dreaming => {
-                self.player.breath.set_weight(0.6);
-                self.player.look_at.set_target(0.0, -0.1);
-            }
-            AvatarState::Listening => {
-                self.player.breath.set_weight(0.95);
-                self.player.look_at.set_target(0.0, 0.08);
-            }
-        }
-    }
 }
 
 impl Avatar for Live2dAvatar {
@@ -2281,7 +2280,7 @@ impl Avatar for Live2dAvatar {
             return false;
         }
         self.state = state;
-        self.apply_state_preset(state);
+        self.player.apply_state_preset(state);
         let (pose, events) = self.player.step(0.0);
         self.last_events = events;
         let Ok(changed) = self.backend.apply_model_pose(&pose) else {

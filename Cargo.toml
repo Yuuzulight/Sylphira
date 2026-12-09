@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/sylphira", "crates/sylphira-ffi", "crates/sylphira-live2d", "crates/sylphira-host"]
+members = [
+    "crates/sylphira",
+    "crates/sylphira-embed",
+    "crates/sylphira-ffi",
+    "crates/sylphira-live2d",
+    "crates/sylphira-host",
+]
 resolver = "3"
 
 [workspace.package]

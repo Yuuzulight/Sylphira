@@ -2,7 +2,7 @@ use std::io::{BufRead, Seek};
 
 use sylphira::Frame;
 
-use crate::core::Model;
+use crate::RegionTransform;
 use crate::scene::{
     ColorBlendMode, INVERTED_MASK_FLAG, Mesh, Point, RenderItem, RenderPlan, Scene,
 };
@@ -129,34 +129,24 @@ impl Texture {
     }
 }
 
-pub(crate) fn render(
-    model: &Model,
+pub(crate) fn render_with_transform(
+    scene: &Scene<'_>,
     textures: &[Texture],
     width: u32,
     height: u32,
+    transform: RegionTransform,
 ) -> Result<Frame> {
-    let canvas = model.canvas()?;
-    let scene = model.scene()?;
-    let scale = (width as f32 / canvas.size.x).min(height as f32 / canvas.size.y);
-    let origin = Point {
-        x: (width as f32 - canvas.size.x * scale) * 0.5 + canvas.origin.x * scale,
-        y: (height as f32 - canvas.size.y * scale) * 0.5 + canvas.origin.y * scale,
-    };
-    let unit = canvas.pixels_per_unit * scale;
     let positions: Vec<Vec<Point>> = scene
         .meshes
         .iter()
         .map(|mesh| {
             mesh.positions
                 .iter()
-                .map(|point| Point {
-                    x: origin.x + point.x * unit,
-                    y: origin.y - point.y * unit,
-                })
+                .map(|&point| transform.to_pixel(point))
                 .collect()
         })
         .collect();
-    render_scene(&scene, &positions, textures, width, height)
+    render_scene(scene, &positions, textures, width, height)
 }
 
 pub(crate) fn render_scene(

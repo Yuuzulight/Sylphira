@@ -1,36 +1,39 @@
 # Using Sylphira from Mana
 
-Nothing in Mana has changed yet. This is the plan.
+Mana starts the [`sylphira-embed`](embed-protocol.md) executable when it displays
+a Live2D avatar or sprite in chat or the companion. Sylphira opens the model and
+returns transparent frames for Mana to display. Each view owns its renderer
+process.
 
-## Pinning
+## Building the renderer
 
-The same way Mana pins Folio and Arcana: by commit, never by branch.
+Pin Sylphira to a commit. On each target platform, run
+`cargo build --locked --release -p sylphira-embed` from that checkout. Pass the
+resulting `target/release/sylphira-embed` (`sylphira-embed.exe` on Windows) to
+Mana's build as `MANA_SYLPHIRA_BINARY`, with its SHA-256 as
+`MANA_SYLPHIRA_SHA256`. Use the same operating system and architecture as Mana.
 
-- **Desktop app (Tauri, Rust):** a git dependency with a `rev`:
-  `sylphira = { git = "https://github.com/Yuuzulight/Sylphira", rev = "<sha>" }`.
-  Needs the repo to exist on GitHub first, or a path dependency for local work.
-- **Native launcher (C#):** uses the `sylphira-ffi` crate (`cdylib`, header in
-  `crates/sylphira-ffi/include/sylphira.h`). Only worth it if the native
-  launcher stays the main avatar host.
+For Live2D, Mana supplies the absolute path to a trusted Cubism Core through
+`SYLPHIRA_CUBISM_CORE_PATH` when starting the renderer. The user selects a local
+`.model3.json` manifest with its model assets. Keep the Cubism Core and model
+assets separate from the renderer executable.
 
-## Signals
+`sylphira-embed` renders Live2D via headless `wgpu` GPU acceleration when an
+adapter is available, falling back seamlessly to CPU rendering when no GPU is
+present or when `SYLPHIRA_EMBED_BACKEND=cpu` is set.
 
-| Mana today | Sylphira |
-|---|---|
-| `companion-state` payload (12 state names) | `AvatarState::from_name`, then `Arbiter::set` / `set_speech` |
-| `lip-sync { open, form }` | `LipSync::new(open, form)` → `Avatar::set_lip_sync` |
-| Done pulse at end of turn | `Arbiter::pulse_done(now)` |
-| Polling `Resolve` every 100 ms | Replace with one wake-up: call `resolve(now)` at `Arbiter::next_deadline()` (`None` means nothing is pending) |
+## Playback
 
-## Frames
+| Mana input | Sylphira request |
+| --- | --- |
+| Avatar selection | `open` with `modelPath`, optional `framing` (`"full"`, `"waist"`, or `"bust"`), and optional `extremeLimits` |
+| Companion state | `update` with `state` |
+| Lip sync | `update` with the `open` and `form` values |
+| Animation timer | Empty `update` after the suggested `nextFrameMs` delay (33 ms cadence) |
+| View closes or avatar changes | `close` |
 
-`Frame` is premultiplied BGRA with `stride = width * 4`, which is what
-`UpdateLayeredWindow` takes. The launcher can hand `frame().pixels` straight to
-its existing layered-window path, and only when a setter returned `true`.
+On a frame response, convert Sylphira's premultiplied BGRA to the display
+surface's pixel format. A zero-byte frame response keeps the previous frame.
 
-## First real step
-
-Replace the launcher's `idle.png` / `talking.png` fallback with
-`SpriteAvatar`, through a minimal C ABI (open, set state, set lip-sync, get a
-frame pointer). It's the smallest real change, it exercises the whole contract,
-and it gives a before/after measurement in Mana.
+The older native launcher can still use `sylphira-ffi` through the C header in
+`crates/sylphira-ffi/include/sylphira.h` for sprites.
