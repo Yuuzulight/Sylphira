@@ -6,10 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable, bytes_of};
+use sylphira::LipSync;
 use sylphira_live2d::animation::Motion;
 use sylphira_live2d::gpu::{GpuAvatar, GpuOptions, OUTPUT_FORMAT};
 use sylphira_live2d::physics::Physics;
 use sylphira_live2d::{Live2dModel, Live2dPlayer, LoadLimits, MotionPriority, TrackingController};
+use sylphira_vrm::gpu::{GpuOptions as VrmGpuOptions, GpuVrmAvatar};
+use sylphira_vrm::{RigState, VrmFraming, VrmLoadLimits, VrmModel, VrmPlayer};
 use wgpu::*;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -97,8 +100,52 @@ pub(crate) fn load_model_and_player(opts: &HostOptions) -> AppResult<(Live2dMode
     Ok((model, player))
 }
 
+pub(crate) fn resolve_vrm_load_limits(opts: &HostOptions) -> VrmLoadLimits {
+    let mut limits = if opts.extreme_limits {
+        VrmLoadLimits::extreme()
+    } else {
+        VrmLoadLimits::default()
+    };
+    if let Some(max_textures) = opts.max_textures {
+        limits.max_textures = max_textures;
+    }
+    if let Some(max_mb) = opts.max_texture_mb {
+        limits.max_texture_bytes = max_mb.saturating_mul(1024 * 1024);
+    }
+    limits
+}
+
+pub(crate) fn load_vrm_scene(opts: &HostOptions) -> AppResult<(VrmModel, RigState, VrmPlayer)> {
+    let limits = resolve_vrm_load_limits(opts);
+    let model = VrmModel::open_with_limits(&opts.model_path, limits)?;
+    let mut rig = RigState::new(&model);
+    rig.physics_enabled = opts.use_physics;
+    let mut player = VrmPlayer::from_model(&model);
+    if !opts.use_breath {
+        player.breath_enabled = false;
+    }
+    if let Some(exp_name) = &opts.expression
+        && !player.set_expression(exp_name)
+    {
+        return Err(format!("expression '{exp_name}' was not found in VRM model").into());
+    }
+    player.step(&model, &mut rig, 0.0);
+    Ok((model, rig, player))
+}
+
+enum LoadedScene {
+    Live2d(Box<Live2dModel>, Box<Live2dPlayer>),
+    Vrm(Box<VrmModel>, Box<RigState>, Box<VrmPlayer>),
+}
+
 fn run_windowed(opts: HostOptions) -> AppResult<()> {
-    let (model, player) = load_model_and_player(&opts)?;
+    let loaded = if opts.is_vrm() {
+        let (model, rig, player) = load_vrm_scene(&opts)?;
+        LoadedScene::Vrm(Box::new(model), Box::new(rig), Box::new(player))
+    } else {
+        let (model, player) = load_model_and_player(&opts)?;
+        LoadedScene::Live2d(Box::new(model), Box::new(player))
+    };
     let udp = UdpTrackingReceiver::bind(
         opts.bind_addr,
         opts.vmc_udp,
@@ -108,8 +155,7 @@ fn run_windowed(opts: HostOptions) -> AppResult<()> {
 
     let mut app = HostApp {
         opts,
-        model: Some(model),
-        player: Some(player),
+        loaded: Some(loaded),
         udp: Some(udp),
         state: None,
         failed: None,
@@ -124,8 +170,7 @@ fn run_windowed(opts: HostOptions) -> AppResult<()> {
 
 struct HostApp {
     opts: HostOptions,
-    model: Option<Live2dModel>,
-    player: Option<Live2dPlayer>,
+    loaded: Option<LoadedScene>,
     udp: Option<UdpTrackingReceiver>,
     state: Option<WindowState>,
     failed: Option<Box<dyn std::error::Error>>,
@@ -308,16 +353,56 @@ fn make_uniforms(
     }
 }
 
+enum HostAvatar {
+    Live2d {
+        avatar: Box<GpuAvatar>,
+        player: Box<Live2dPlayer>,
+        saved_physics: Option<Physics>,
+    },
+    Vrm {
+        avatar: Box<GpuVrmAvatar>,
+        rig: Box<RigState>,
+        player: Box<VrmPlayer>,
+    },
+}
+
+impl HostAvatar {
+    fn texture_view(&self) -> &TextureView {
+        match self {
+            Self::Live2d { avatar, .. } => avatar.texture_view(),
+            Self::Vrm { avatar, .. } => avatar.texture_view(),
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> AppResult<()> {
+        match self {
+            Self::Live2d { avatar, .. } => avatar.resize(width, height)?,
+            Self::Vrm { avatar, .. } => avatar.resize(width, height)?,
+        }
+        Ok(())
+    }
+
+    fn render(&mut self) -> AppResult<()> {
+        match self {
+            Self::Live2d { avatar, .. } => {
+                avatar.render()?;
+            }
+            Self::Vrm { avatar, rig, .. } => {
+                avatar.render(rig, VrmFraming::Full)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct WindowState {
     window: Arc<Window>,
     surface: Surface<'static>,
     config: SurfaceConfiguration,
     device: Device,
     queue: Queue,
-    avatar: GpuAvatar,
+    host_avatar: HostAvatar,
     compositor: Compositor,
-    player: Live2dPlayer,
-    saved_physics: Option<Physics>,
     tracking: TrackingController,
     udp: UdpTrackingReceiver,
     motion_slots: Vec<(String, usize)>,
@@ -337,8 +422,7 @@ struct WindowState {
 impl WindowState {
     async fn open(
         window: Arc<Window>,
-        model: Live2dModel,
-        player: Live2dPlayer,
+        loaded: LoadedScene,
         udp: UdpTrackingReceiver,
         opts: &HostOptions,
     ) -> AppResult<Self> {
@@ -365,37 +449,77 @@ impl WindowState {
         config.alpha_mode = select_alpha_mode(&caps.alpha_modes, opts.transparent);
         config.present_mode = PresentMode::Fifo;
 
-        let avatar = GpuAvatar::new_with_options(
-            model,
-            &device,
-            &queue,
-            config.width,
-            config.height,
-            GpuOptions {
-                msaa_samples: opts.msaa_samples,
-            },
-        )?;
         let mut tracking = TrackingController::new();
-        if let Some(vtube) = avatar.vtube_config() {
-            tracking.set_vtube_mappings(vtube.parameter_settings.clone());
-        }
+        let (host_avatar, motion_slots, expression_names) = match loaded {
+            LoadedScene::Live2d(model, player) => {
+                let avatar = GpuAvatar::new_with_options(
+                    *model,
+                    &device,
+                    &queue,
+                    config.width,
+                    config.height,
+                    GpuOptions {
+                        msaa_samples: opts.msaa_samples,
+                    },
+                )?;
+                if let Some(vtube) = avatar.vtube_config() {
+                    tracking.set_vtube_mappings(vtube.parameter_settings.clone());
+                }
+                let motion_slots = collect_motion_slots(&player);
+                let expression_names: Vec<String> = player
+                    .expression
+                    .expression_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                (
+                    HostAvatar::Live2d {
+                        avatar: Box::new(avatar),
+                        player,
+                        saved_physics: None,
+                    },
+                    motion_slots,
+                    expression_names,
+                )
+            }
+            LoadedScene::Vrm(model, rig, player) => {
+                let expression_names: Vec<String> = player
+                    .expression_names(&model)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let avatar = GpuVrmAvatar::new_with_options(
+                    *model,
+                    &device,
+                    &queue,
+                    config.width,
+                    config.height,
+                    VrmGpuOptions {
+                        msaa_samples: opts.msaa_samples,
+                    },
+                )?;
+                (
+                    HostAvatar::Vrm {
+                        avatar: Box::new(avatar),
+                        rig,
+                        player,
+                    },
+                    Vec::new(),
+                    expression_names,
+                )
+            }
+        };
+
         surface.configure(&device, &config);
         let compositor = Compositor::new(
             &device,
             &queue,
             config.format,
-            avatar.texture_view(),
+            host_avatar.texture_view(),
             config.alpha_mode,
             opts,
         );
 
-        let motion_slots = collect_motion_slots(&player);
-        let expression_names: Vec<String> = player
-            .expression
-            .expression_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         let expression_cursor = opts
             .expression
             .as_deref()
@@ -408,10 +532,8 @@ impl WindowState {
             config,
             device,
             queue,
-            avatar,
+            host_avatar,
             compositor,
-            player,
-            saved_physics: None,
             tracking,
             udp,
             motion_slots,
@@ -432,9 +554,9 @@ impl WindowState {
     fn resize(&mut self, size: PhysicalSize<u32>) -> AppResult<()> {
         self.drawable = size.width != 0 && size.height != 0;
         if self.drawable {
-            self.avatar.resize(size.width, size.height)?;
+            self.host_avatar.resize(size.width, size.height)?;
             self.compositor
-                .update_avatar_view(&self.device, self.avatar.texture_view());
+                .update_avatar_view(&self.device, self.host_avatar.texture_view());
             self.config.width = size.width;
             self.config.height = size.height;
             self.surface.configure(&self.device, &self.config);
@@ -444,23 +566,29 @@ impl WindowState {
     }
 
     fn trigger_default_motion(&mut self) {
+        let HostAvatar::Live2d { player, .. } = &mut self.host_avatar else {
+            return;
+        };
         if let Some(group) = &self.trigger_group {
-            let count = self.player.motion.motion_count(group);
+            let count = player.motion.motion_count(group);
             if count > 0 {
                 let idx = self.hit_cursor % count;
                 self.hit_cursor = self.hit_cursor.wrapping_add(1);
-                let _ = self.player.start_motion(group, idx, MotionPriority::Force);
+                let _ = player.start_motion(group, idx, MotionPriority::Force);
                 return;
             }
         }
         if let Some((group, idx)) = self.motion_slots.first().cloned() {
-            let _ = self.player.start_motion(&group, idx, MotionPriority::Force);
+            let _ = player.start_motion(&group, idx, MotionPriority::Force);
         }
     }
 
     fn trigger_slot(&mut self, slot: usize) {
+        let HostAvatar::Live2d { player, .. } = &mut self.host_avatar else {
+            return;
+        };
         if let Some((group, idx)) = self.motion_slots.get(slot).cloned() {
-            let _ = self.player.start_motion(&group, idx, MotionPriority::Force);
+            let _ = player.start_motion(&group, idx, MotionPriority::Force);
         }
     }
 
@@ -473,28 +601,52 @@ impl WindowState {
             Some(i) if i + 1 < self.expression_names.len() => Some(i + 1),
             Some(_) => None,
         };
-        match self.expression_cursor {
-            Some(idx) => {
-                let name = self.expression_names[idx].clone();
-                let _ = self.player.set_expression(&name);
-            }
-            None => self.player.clear_expression(),
+        match &mut self.host_avatar {
+            HostAvatar::Live2d { player, .. } => match self.expression_cursor {
+                Some(idx) => {
+                    let name = self.expression_names[idx].clone();
+                    let _ = player.set_expression(&name);
+                }
+                None => player.clear_expression(),
+            },
+            HostAvatar::Vrm { player, .. } => match self.expression_cursor {
+                Some(idx) => {
+                    let name = self.expression_names[idx].clone();
+                    let _ = player.set_expression(&name);
+                }
+                None => player.clear_expression(),
+            },
         }
     }
 
     fn toggle_physics(&mut self) {
-        if let Some(physics) = self.player.physics.take() {
-            self.saved_physics = Some(physics);
-        } else if let Some(mut physics) = self.saved_physics.take() {
-            physics.reset();
-            self.player.physics = Some(physics);
+        match &mut self.host_avatar {
+            HostAvatar::Live2d {
+                player,
+                saved_physics,
+                ..
+            } => {
+                if let Some(physics) = player.physics.take() {
+                    *saved_physics = Some(physics);
+                } else if let Some(mut physics) = saved_physics.take() {
+                    physics.reset();
+                    player.physics = Some(physics);
+                }
+            }
+            HostAvatar::Vrm { avatar, rig, .. } => {
+                rig.physics_enabled = !rig.physics_enabled;
+                if rig.physics_enabled {
+                    rig.reset_physics(avatar.model());
+                }
+            }
         }
     }
 
     fn handle_click(&mut self, borderless_or_transparent: bool) {
         let mut matched_motion = false;
-        if let Some((x, y)) = self.cursor_pos
-            && let Ok(hits) = self.avatar.hit_test_frame(x, y)
+        if let HostAvatar::Live2d { avatar, player, .. } = &mut self.host_avatar
+            && let Some((x, y)) = self.cursor_pos
+            && let Ok(hits) = avatar.hit_test_frame(x, y)
             && !hits.is_empty()
         {
             let mut target_group: Option<String> = None;
@@ -504,8 +656,7 @@ impl WindowState {
                     format!("Tap{area}"),
                     (*area).to_owned(),
                 ] {
-                    if let Some(found) = self
-                        .player
+                    if let Some(found) = player
                         .motion
                         .motion_groups()
                         .into_iter()
@@ -523,13 +674,11 @@ impl WindowState {
                 .or_else(|| self.trigger_group.clone())
                 .or_else(|| self.motion_slots.first().map(|(group, _)| group.clone()));
             if let Some(group) = group {
-                let count = self.player.motion.motion_count(&group);
+                let count = player.motion.motion_count(&group);
                 if count > 0 {
                     let idx = self.hit_cursor % count;
                     self.hit_cursor = self.hit_cursor.wrapping_add(1);
-                    matched_motion = self
-                        .player
-                        .start_motion(&group, idx, MotionPriority::Normal);
+                    matched_motion = player.start_motion(&group, idx, MotionPriority::Normal);
                 }
             }
         }
@@ -553,16 +702,55 @@ impl WindowState {
 
         if !self.paused {
             self.tracking.step(dt);
-            if self.tracking.weight() > 0.0 || self.tracking.is_tracking_active() {
-                self.player
-                    .set_tracking(Some(self.tracking.to_tracking_inputs()));
-                if self.follow_cursor {
-                    self.player.clear_look_at();
+            let tracking_active =
+                self.tracking.weight() > 0.0 || self.tracking.is_tracking_active();
+            match &mut self.host_avatar {
+                HostAvatar::Live2d { avatar, player, .. } => {
+                    if tracking_active {
+                        player.set_tracking(Some(self.tracking.to_tracking_inputs()));
+                        if self.follow_cursor {
+                            player.clear_look_at();
+                        }
+                    } else {
+                        player.set_tracking(None);
+                    }
+                    player.apply_to_gpu(avatar, dt)?;
                 }
-            } else {
-                self.player.set_tracking(None);
+                HostAvatar::Vrm {
+                    avatar,
+                    rig,
+                    player,
+                } => {
+                    if tracking_active {
+                        let inputs = self.tracking.to_tracking_inputs();
+                        let mouth_open = inputs
+                            .parameters
+                            .get("ParamMouthOpenY")
+                            .copied()
+                            .unwrap_or(0.0);
+                        let mouth_form = inputs
+                            .parameters
+                            .get("ParamMouthForm")
+                            .copied()
+                            .unwrap_or(0.0);
+                        player.set_lip_sync(LipSync::new(mouth_open, mouth_form));
+                        if !self.follow_cursor {
+                            let gx = inputs
+                                .parameters
+                                .get("ParamEyeBallX")
+                                .copied()
+                                .unwrap_or(0.0);
+                            let gy = inputs
+                                .parameters
+                                .get("ParamEyeBallY")
+                                .copied()
+                                .unwrap_or(0.0);
+                            player.set_look_at(gx, gy);
+                        }
+                    }
+                    player.step(avatar.model(), rig, dt);
+                }
             }
-            self.player.apply_to_gpu(&mut self.avatar, dt)?;
         }
 
         let frame = match self.surface.get_current_texture() {
@@ -576,7 +764,7 @@ impl WindowState {
             Err(error) => return Err(error.into()),
         };
 
-        self.avatar.render()?;
+        self.host_avatar.render()?;
         let view = frame.texture.create_view(&TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -647,19 +835,9 @@ impl ApplicationHandler for HostApp {
                 attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
             }
             let window = events.create_window(attrs)?;
-            let model = self.model.take().ok_or("host model already loaded")?;
-            let player = self
-                .player
-                .take()
-                .ok_or("host player already initialized")?;
+            let loaded = self.loaded.take().ok_or("host model already loaded")?;
             let udp = self.udp.take().ok_or("host UDP sockets already moved")?;
-            pollster::block_on(WindowState::open(
-                Arc::new(window),
-                model,
-                player,
-                udp,
-                &self.opts,
-            ))
+            pollster::block_on(WindowState::open(Arc::new(window), loaded, udp, &self.opts))
         })();
         match opened {
             Ok(state) => {
@@ -699,7 +877,10 @@ impl ApplicationHandler for HostApp {
                     let h = state.config.height.max(1) as f32;
                     let nx = (x / w) * 2.0 - 1.0;
                     let ny = 1.0 - (y / h) * 2.0;
-                    state.player.set_look_at(nx, ny);
+                    match &mut state.host_avatar {
+                        HostAvatar::Live2d { player, .. } => player.set_look_at(nx, ny),
+                        HostAvatar::Vrm { player, .. } => player.set_look_at(nx, ny),
+                    }
                 }
                 Ok(())
             }
@@ -723,7 +904,17 @@ impl ApplicationHandler for HostApp {
                         state.window.request_redraw();
                     }
                     Key::Character("r" | "R") => {
-                        state.player.reset();
+                        match &mut state.host_avatar {
+                            HostAvatar::Live2d { player, .. } => player.reset(),
+                            HostAvatar::Vrm {
+                                avatar,
+                                rig,
+                                player,
+                            } => {
+                                player.reset();
+                                rig.reset_physics(avatar.model());
+                            }
+                        }
                         state.tracking.reset();
                         state.expression_cursor = None;
                         state.paused = false;
@@ -744,10 +935,15 @@ impl ApplicationHandler for HostApp {
                     Key::Character("p" | "P") => {
                         state.toggle_physics();
                     }
-                    Key::Character("b" | "B") => {
-                        let next = !state.player.breath.is_enabled();
-                        state.player.breath.set_enabled(next);
-                    }
+                    Key::Character("b" | "B") => match &mut state.host_avatar {
+                        HostAvatar::Live2d { player, .. } => {
+                            let next = !player.breath.is_enabled();
+                            player.breath.set_enabled(next);
+                        }
+                        HostAvatar::Vrm { player, .. } => {
+                            player.breath_enabled = !player.breath_enabled;
+                        }
+                    },
                     Key::Character(digit) if digit.len() == 1 => {
                         if let Some(ch) = digit.chars().next()
                             && ('1'..='9').contains(&ch)

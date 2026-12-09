@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### VRM 0.x & 1.0 Support (`sylphira-vrm`, `sylphira-embed`, `sylphira-host`)
+
+- **New pure-Rust `sylphira-vrm` crate**: Clean-room GLB / glTF 2.0 / VRM 0.x &
+  VRM 1.0 parser (`VrmModel`, `VrmLoadLimits::default` / `extreme`), embedded
+  PNG / WebP / JPEG (`zune-jpeg`) texture decoding, sparse & dense morph
+  targets, linear blend skinning, humanoid relaxed standing pose, Verlet
+  SpringBone physics with sphere/capsule colliders, smooth expression
+  crossfades + viseme `{ open, form }` lip-sync + natural blink/breath/gaze
+  (`VrmPlayer`, `VrmAvatar`), CPU software fallback rasterizer (`raster`), and
+  transparent `wgpu` MToon GPU renderer (`GpuVrmAvatar`, `vrm_mtoon.wgsl`)
+  with cel shading, rim lighting, matcap, emission, alpha modes, culling,
+  outlines, and 1×/4× MSAA.
+- **`sylphira-embed` integration**: Added `format: "vrm"` (`hello` reports
+  `["sprite", "live2d", "vrm"]`), framing (`full`/`waist`/`bust`), `extremeLimits`,
+  headless `wgpu` rendering with automatic CPU fallback, and protocol tests.
+- **`sylphira-host` integration**: Added `--model <PATH>` (and single-arg
+  `.vrm`) support without requiring Cubism Core, plus windowed transparent OBS
+  presentation, `--msaa <1|4>`, `--headless-benchmark`, and `--dump-sequence`.
+
 ### Compatibility Polish (`sylphira-live2d`, `sylphira-host`)
 
 - **Backface culling (`csmIsDoubleSided`)**: Added `DOUBLE_SIDED_FLAG` /

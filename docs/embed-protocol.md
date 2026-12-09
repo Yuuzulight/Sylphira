@@ -16,8 +16,8 @@ of bytes in its `bytes` field. Standard output carries this protocol exclusively
 
 | Request | Purpose |
 | --- | --- |
-| `{"type":"hello","version":1}` | First request. Returns `formats` containing `sprite` and `live2d`. |
-| `{"type":"open","version":1,"format":"live2d","modelPath":"/local/avatar/avatar.model3.json","width":240,"height":320,"framing":"bust","extremeLimits":false}` | Loads the local avatar and returns its first frame. Width and height are each 1 through 640. Optional `framing` (`"full"` default, `"waist"`, or `"bust"`) crops/zooms to the full canvas, upper torso, or head/bust. Optional `extremeLimits` (`false` default) raises Live2D asset limits to `LoadLimits::extreme()` (up to 64 textures / 2048 MiB). |
+| `{"type":"hello","version":1}` | First request. Returns `formats` containing `sprite`, `live2d`, and `vrm`. |
+| `{"type":"open","version":1,"format":"live2d","modelPath":"/local/avatar/avatar.model3.json","width":240,"height":320,"framing":"bust","extremeLimits":false}` | Loads the local avatar (`sprite`, `live2d`, or `vrm`) and returns its first frame. Width and height are each 1 through 640. Optional `framing` (`"full"` default, `"waist"`, or `"bust"`) crops/zooms to the full character/canvas, upper torso, or head/bust. Optional `extremeLimits` (`false` default) raises Live2D/VRM asset limits to `extreme()`. |
 | `{"type":"update","state":"talking","open":0.65,"form":0.1}` | Applies state and lip sync. Omitted fields keep their value. An empty update advances timed animation. Render work and frame delivery are limited to at most one update per 33 ms (~30 FPS). Timing uses the child process clock. |
 | `{"type":"close"}` | Acknowledges the request and exits. |
 
@@ -33,16 +33,17 @@ Failed requests return `version:1`, `ok:false`, `bytes:0`, and a stable
 the connection.
 
 The host supplies absolute local paths to approved model assets. For `sprite`,
-pass a PNG or a Sylphira sprite directory containing `idle.png`. For `live2d`,
-pass a `.model3.json` manifest. The native host may set
+pass a PNG or a Sylphira sprite directory containing `idle.png`. For `vrm`,
+pass a `.vrm` binary (VRM 0.x or VRM 1.0); `cubismCorePath` must be omitted.
+For `live2d`, pass a `.model3.json` manifest. The native host may set
 `SYLPHIRA_CUBISM_CORE_PATH` when launching the child to a trusted Cubism Core
 library installed separately. A request's optional `cubismCorePath` must resolve
 to that same configured path. Core executes native code and parses the MOC3
 within the child process. Import approval and trust for SDK binaries and model
 assets belong to the native host.
 
-For `live2d`, `sylphira-embed` attempts headless `wgpu` GPU rendering with a
-reusable readback staging buffer and automatically falls back to CPU
+For `live2d` and `vrm`, `sylphira-embed` attempts headless `wgpu` GPU rendering
+with a reusable readback staging buffer and automatically falls back to CPU
 rasterization if no compatible GPU adapter or device is available. Set
 `SYLPHIRA_EMBED_BACKEND=cpu` to force CPU rasterization explicitly.
 
@@ -57,4 +58,10 @@ To smoke-test a local SDK and model, set `SYLPHIRA_CUBISM_CORE_PATH` and
 
 ```sh
 cargo test --locked -p sylphira-embed --test protocol renders_user_supplied_live2d_model_through_stdio -- --ignored
+```
+
+To smoke-test a local `.vrm` model, set `SYLPHIRA_TEST_VRM_MODEL` to its absolute path and run:
+
+```sh
+cargo test --locked -p sylphira-embed --test protocol renders_user_supplied_vrm_model_through_stdio -- --ignored
 ```

@@ -12,6 +12,7 @@ const MAX_JSON_BYTES: usize = 8192;
 pub enum Format {
     Sprite,
     Live2d,
+    Vrm,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -87,7 +88,7 @@ impl Response {
 
     pub fn hello() -> Self {
         Self {
-            formats: Some(&["sprite", "live2d"]),
+            formats: Some(&["sprite", "live2d", "vrm"]),
             ..Self::success(None)
         }
     }

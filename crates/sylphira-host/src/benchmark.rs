@@ -4,9 +4,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde::Serialize;
-use sylphira::LipSync;
+use sylphira::{AvatarState, LipSync};
 use sylphira_live2d::gpu::{GpuAvatar, GpuOptions};
 use sylphira_live2d::{Live2dPlayer, MotionPriority, TrackingController, TrackingFrame};
+use sylphira_vrm::VrmFraming;
+use sylphira_vrm::gpu::{GpuOptions as VrmGpuOptions, GpuVrmAvatar};
 use wgpu::*;
 
 use crate::cli::HostOptions;
@@ -40,28 +42,65 @@ pub fn run_headless_benchmark(
     out_json: Option<&Path>,
 ) -> BoxResult<()> {
     let (adapter_info, device, queue) = init_headless_gpu()?;
-    let mut player_and_avatar = load_headless_scene(opts, &device, &queue)?;
-    let (avatar, player) = (&mut player_and_avatar.0, &mut player_and_avatar.1);
-
-    let mut tracking = TrackingController::new();
-    if let Some(vtube) = avatar.vtube_config() {
-        tracking.set_vtube_mappings(vtube.parameter_settings.clone());
-    }
     let dt = 1.0 / 60.0;
-
-    for i in 0..WARMUP_FRAMES {
-        drive_simulated_frame(player, &mut tracking, i, dt);
-        player.apply_to_gpu(avatar, dt)?;
-        device.poll(PollType::wait_for(avatar.render()?))?;
-    }
-
     let mut durations_ms = Vec::with_capacity(frames);
-    for i in 0..frames {
-        let start = Instant::now();
-        drive_simulated_frame(player, &mut tracking, WARMUP_FRAMES + i, dt);
-        player.apply_to_gpu(avatar, dt)?;
-        device.poll(PollType::wait_for(avatar.render()?))?;
-        durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+
+    if opts.is_vrm() {
+        let (model, mut rig, mut player) = crate::load_vrm_scene(opts)?;
+        let mut avatar = GpuVrmAvatar::new_with_options(
+            model,
+            &device,
+            &queue,
+            opts.width,
+            opts.height,
+            VrmGpuOptions {
+                msaa_samples: opts.msaa_samples,
+            },
+        )?;
+        for i in 0..WARMUP_FRAMES {
+            let t = (i as f32) * dt;
+            player.set_lip_sync(LipSync::new(
+                0.35 + 0.35 * (t * 5.0).sin().abs(),
+                0.3 * (t * 2.0).sin(),
+            ));
+            player.set_look_at(0.4 * (t * 1.6).sin(), 0.2 * (t * 1.3).cos());
+            player.step(avatar.model(), &mut rig, dt);
+            device.poll(PollType::wait_for(avatar.render(&rig, VrmFraming::Full)?))?;
+        }
+        for i in 0..frames {
+            let start = Instant::now();
+            let t = ((WARMUP_FRAMES + i) as f32) * dt;
+            player.set_lip_sync(LipSync::new(
+                0.35 + 0.35 * (t * 5.0).sin().abs(),
+                0.3 * (t * 2.0).sin(),
+            ));
+            player.set_look_at(0.4 * (t * 1.6).sin(), 0.2 * (t * 1.3).cos());
+            player.step(avatar.model(), &mut rig, dt);
+            device.poll(PollType::wait_for(avatar.render(&rig, VrmFraming::Full)?))?;
+            durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    } else {
+        let mut player_and_avatar = load_headless_scene(opts, &device, &queue)?;
+        let (avatar, player) = (&mut player_and_avatar.0, &mut player_and_avatar.1);
+
+        let mut tracking = TrackingController::new();
+        if let Some(vtube) = avatar.vtube_config() {
+            tracking.set_vtube_mappings(vtube.parameter_settings.clone());
+        }
+
+        for i in 0..WARMUP_FRAMES {
+            drive_simulated_frame(player, &mut tracking, i, dt);
+            player.apply_to_gpu(avatar, dt)?;
+            device.poll(PollType::wait_for(avatar.render()?))?;
+        }
+
+        for i in 0..frames {
+            let start = Instant::now();
+            drive_simulated_frame(player, &mut tracking, WARMUP_FRAMES + i, dt);
+            player.apply_to_gpu(avatar, dt)?;
+            device.poll(PollType::wait_for(avatar.render()?))?;
+            durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     let sum_ms: f64 = durations_ms.iter().sum();
@@ -138,6 +177,10 @@ pub fn run_dump_sequence(opts: &HostOptions, dir: &Path) -> BoxResult<()> {
         opts.height,
         dir.display()
     );
+
+    if opts.is_vrm() {
+        return run_vrm_dump_sequence(opts, &device, &queue, dir);
+    }
 
     let (mut avatar, mut player) = load_headless_scene(opts, &device, &queue)?;
     let dt = 1.0 / 60.0;
@@ -283,6 +326,153 @@ pub fn run_dump_sequence(opts: &HostOptions, dir: &Path) -> BoxResult<()> {
     )?;
 
     println!("Saved 7 sequence PNGs to {}", dir.display());
+    Ok(())
+}
+
+fn save_vrm_pose(
+    device: &Device,
+    queue: &Queue,
+    avatar: &mut GpuVrmAvatar,
+    rig: &sylphira_vrm::RigState,
+    framing: VrmFraming,
+    path: &Path,
+) -> BoxResult<()> {
+    device.poll(PollType::wait_for(avatar.render(rig, framing)?))?;
+    save_texture_png(device, queue, avatar.texture(), path)
+}
+
+fn run_vrm_dump_sequence(
+    opts: &HostOptions,
+    device: &Device,
+    queue: &Queue,
+    dir: &Path,
+) -> BoxResult<()> {
+    let (model, mut rig, mut player) = crate::load_vrm_scene(opts)?;
+    let mut avatar = GpuVrmAvatar::new_with_options(
+        model,
+        device,
+        queue,
+        opts.width,
+        opts.height,
+        VrmGpuOptions {
+            msaa_samples: opts.msaa_samples,
+        },
+    )?;
+    let dt = 1.0 / 60.0;
+
+    // 01_neutral.png: relaxed standing neutral pose.
+    player.reset();
+    player.blink_enabled = false;
+    player.step(avatar.model(), &mut rig, 0.0);
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Full,
+        &dir.join("01_neutral.png"),
+    )?;
+
+    // 02_idle.png: mid-idle breathing & SpringBone settle.
+    for _ in 0..60 {
+        player.step(avatar.model(), &mut rig, dt);
+    }
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Full,
+        &dir.join("02_idle.png"),
+    )?;
+
+    // 03_excited.png: Excited / Happy state.
+    player.set_state(AvatarState::Excited);
+    for _ in 0..20 {
+        player.step(avatar.model(), &mut rig, dt);
+    }
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Waist,
+        &dir.join("03_excited.png"),
+    )?;
+
+    // 04_expression.png: Surprised or custom expression / Sad state.
+    if let Some(exp) = opts.expression.clone().or_else(|| {
+        player
+            .expression_names(avatar.model())
+            .into_iter()
+            .find(|n| n.eq_ignore_ascii_case("surprised"))
+            .map(str::to_owned)
+    }) {
+        let _ = player.set_expression(&exp);
+    } else {
+        player.set_state(AvatarState::Sad);
+    }
+    for _ in 0..20 {
+        player.step(avatar.model(), &mut rig, dt);
+    }
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Bust,
+        &dir.join("04_expression.png"),
+    )?;
+
+    // 05_blink.png: eye blink closed via Dreaming/Blink.
+    player.reset();
+    player.set_state(AvatarState::Dreaming);
+    for _ in 0..20 {
+        player.step(avatar.model(), &mut rig, dt);
+    }
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Bust,
+        &dir.join("05_blink.png"),
+    )?;
+
+    // 06_lipsync.png: open mouth lip-sync + smile.
+    player.reset();
+    player.blink_enabled = false;
+    player.set_state(AvatarState::Talking);
+    player.set_lip_sync(LipSync::new(0.85, 0.2));
+    for _ in 0..20 {
+        player.step(avatar.model(), &mut rig, dt);
+    }
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Bust,
+        &dir.join("06_lipsync.png"),
+    )?;
+
+    // 07_head_turn_physics.png: head turn + SpringBone sway.
+    player.reset();
+    player.blink_enabled = false;
+    player.set_look_at(0.85, 0.35);
+    for _ in 0..30 {
+        player.step(avatar.model(), &mut rig, dt);
+    }
+    save_vrm_pose(
+        device,
+        queue,
+        &mut avatar,
+        &rig,
+        VrmFraming::Waist,
+        &dir.join("07_head_turn_physics.png"),
+    )?;
+
+    println!("Saved 7 VRM sequence PNGs to {}", dir.display());
     Ok(())
 }
 

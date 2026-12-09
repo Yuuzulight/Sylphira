@@ -1,7 +1,7 @@
 # Using Sylphira from Mana
 
 Mana starts the [`sylphira-embed`](embed-protocol.md) executable when it displays
-a Live2D avatar or sprite in chat or the companion. Sylphira opens the model and
+a VRM, Live2D, or sprite avatar in chat or the companion. Sylphira opens the model and
 returns transparent frames for Mana to display. Each view owns its renderer
 process.
 
@@ -15,11 +15,13 @@ Mana's build as `MANA_SYLPHIRA_BINARY`, with its SHA-256 as
 
 For Live2D, Mana supplies the absolute path to a trusted Cubism Core through
 `SYLPHIRA_CUBISM_CORE_PATH` when starting the renderer. The user selects a local
-`.model3.json` manifest with its model assets. Keep the Cubism Core and model
-assets separate from the renderer executable.
+`.model3.json` manifest with its model assets. For VRM (`format: "vrm"`), no
+external native runtime is needed—pass the local `.vrm` file path directly
+without `cubismCorePath`. Keep any Cubism Core and model assets separate from
+the renderer executable.
 
-`sylphira-embed` renders Live2D via headless `wgpu` GPU acceleration when an
-adapter is available, falling back seamlessly to CPU rendering when no GPU is
+`sylphira-embed` renders Live2D and VRM via headless `wgpu` GPU acceleration when
+an adapter is available, falling back seamlessly to CPU rendering when no GPU is
 present or when `SYLPHIRA_EMBED_BACKEND=cpu` is set.
 
 ## Playback
