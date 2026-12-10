@@ -1104,3 +1104,12 @@ fn make_pipeline(
         cache: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_backend_is_compiled_on_macos() {
+        assert!(wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
+    }
+}
