@@ -13,7 +13,7 @@ serde_json = "1"
 sylphira = { path = "../sylphira" }
 sylphira-live2d = { path = "../sylphira-live2d", features = ["gpu"] }
 sylphira-vrm = { path = "../sylphira-vrm", features = ["gpu"] }
-wgpu = { version = "26.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
+wgpu = { version = "26.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
 
 [dev-dependencies]
 png = "0.18"

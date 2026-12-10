@@ -1500,6 +1500,12 @@ mod tests {
     use crate::raster::render_scene;
     use crate::scene::{ColorBlendMode, Offscreen};
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_backend_is_compiled_on_macos() {
+        assert!(Instance::enabled_backend_features().contains(wgpu::Backends::METAL));
+    }
+
     fn gpu_context() -> Option<(Device, Queue)> {
         let instance = Instance::new(&InstanceDescriptor::from_env_or_default());
         let adapter =
