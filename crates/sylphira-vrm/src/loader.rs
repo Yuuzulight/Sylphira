@@ -606,6 +606,34 @@ impl VrmModel {
     pub fn bone_node(&self, bone: HumanoidBone) -> Option<usize> {
         self.humanoid_bones.get(&bone).copied()
     }
+
+    /// Returns a mask marking each image index referenced by at least one material.
+    pub fn referenced_image_indices(&self) -> Vec<bool> {
+        let mut used = vec![false; self.images.len()];
+        let mut mark_tex = |tr: Option<TextureRef>| {
+            if let Some(tr) = tr
+                && let Some(tex) = self.textures.get(tr.texture_index)
+                && let Some(slot) = used.get_mut(tex.image_index)
+            {
+                *slot = true;
+            }
+        };
+        for mat in &self.materials {
+            mark_tex(mat.base_color_texture);
+            mark_tex(mat.shade_texture);
+            mark_tex(mat.matcap_texture);
+            mark_tex(mat.emissive_texture);
+            mark_tex(mat.outline_width_texture);
+        }
+        used
+    }
+
+    /// Releases CPU-side decoded RGBA image buffers after GPU texture upload.
+    pub fn release_cpu_images(&mut self) {
+        for img in &mut self.images {
+            img.rgba = Vec::new();
+        }
+    }
 }
 
 fn parse_glb_chunks(bytes: &[u8], max_json_bytes: usize) -> Result<(&[u8], &[u8])> {
@@ -973,9 +1001,38 @@ fn verify_acyclic_graph(nodes: &[VrmNode], roots: &[usize]) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+fn sanitize_f32(value: f32, default: f32) -> f32 {
+    if value.is_finite() { value } else { default }
+}
+
+#[inline]
+fn sanitize_vec3(values: [f32; 3], default: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_f32(values[0], default[0]),
+        sanitize_f32(values[1], default[1]),
+        sanitize_f32(values[2], default[2]),
+    ]
+}
+
+#[inline]
+fn sanitize_vec4(values: [f32; 4], default: [f32; 4]) -> [f32; 4] {
+    [
+        sanitize_f32(values[0], default[0]),
+        sanitize_f32(values[1], default[1]),
+        sanitize_f32(values[2], default[2]),
+        sanitize_f32(values[3], default[3]),
+    ]
+}
+
 fn node_trs(node: &GltfNode) -> (Vec3, Quat, Vec3) {
     if let Some(m) = node.matrix {
-        let mat = Mat4::from_cols_array(&m);
+        let mut clean = [0.0_f32; 16];
+        for (i, &v) in m.iter().enumerate() {
+            let identity = if i % 5 == 0 { 1.0 } else { 0.0 };
+            clean[i] = sanitize_f32(v, identity);
+        }
+        let mat = Mat4::from_cols_array(&clean);
         let t = mat.translation();
         let sx = Vec3::new(mat.cols[0][0], mat.cols[0][1], mat.cols[0][2]).length();
         let sy = Vec3::new(mat.cols[1][0], mat.cols[1][1], mat.cols[1][2]).length();
@@ -988,9 +1045,18 @@ fn node_trs(node: &GltfNode) -> (Vec3, Quat, Vec3) {
         let r = mat.extract_rotation();
         return (t, r, s);
     }
-    let t = node.translation.map_or(Vec3::ZERO, Vec3::from_array);
-    let r = node.rotation.map_or(Quat::IDENTITY, Quat::from_array);
-    let s = node.scale.map_or(Vec3::ONE, Vec3::from_array);
+    let t = Vec3::from_array(sanitize_vec3(
+        node.translation.unwrap_or([0.0, 0.0, 0.0]),
+        [0.0, 0.0, 0.0],
+    ));
+    let r = Quat::from_array(sanitize_vec4(
+        node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+        [0.0, 0.0, 0.0, 1.0],
+    ));
+    let s = Vec3::from_array(sanitize_vec3(
+        node.scale.unwrap_or([1.0, 1.0, 1.0]),
+        [1.0, 1.0, 1.0],
+    ));
     (t, r, s)
 }
 
@@ -1004,7 +1070,7 @@ fn parse_materials(
         let mut mat = VrmMaterial {
             name: gmat.name.clone().unwrap_or_default(),
             double_sided: gmat.double_sided.unwrap_or(false),
-            alpha_cutoff: gmat.alpha_cutoff.unwrap_or(0.5),
+            alpha_cutoff: sanitize_f32(gmat.alpha_cutoff.unwrap_or(0.5), 0.5).clamp(0.0, 1.0),
             unlit: gmat.extensions.khr_materials_unlit.is_some(),
             ..VrmMaterial::default()
         };
@@ -1025,14 +1091,14 @@ fn parse_materials(
         };
         if let Some(pbr) = &gmat.pbr_metallic_roughness {
             if let Some(f) = pbr.base_color_factor {
-                mat.base_color_factor = f;
+                mat.base_color_factor = sanitize_vec4(f, [1.0, 1.0, 1.0, 1.0]);
             }
             if let Some(tex) = &pbr.base_color_texture {
                 mat.base_color_texture = Some(parse_tex_ref(tex, num_textures)?);
             }
         }
         if let Some(ef) = gmat.emissive_factor {
-            mat.emissive_factor = ef;
+            mat.emissive_factor = sanitize_vec3(ef, [0.0, 0.0, 0.0]);
         }
         if let Some(et) = &gmat.emissive_texture {
             mat.emissive_texture = Some(parse_tex_ref(et, num_textures)?);
@@ -1043,44 +1109,47 @@ fn parse_materials(
             && let Some(mtoon) = &gmat.extensions.vrmc_materials_mtoon
         {
             if let Some(sc) = mtoon.shade_color_factor {
-                mat.shade_color = sc;
+                mat.shade_color = sanitize_vec3(sc, [1.0, 1.0, 1.0]);
             }
             if let Some(st) = &mtoon.shade_multiply_texture {
                 mat.shade_texture = Some(parse_tex_ref(st, num_textures)?);
             }
             if let Some(ss) = mtoon.shading_shift_factor {
-                mat.shade_shift = ss;
+                mat.shade_shift = sanitize_f32(ss, 0.0);
             }
             if let Some(st) = mtoon.shading_toony_factor {
-                mat.shade_toony = st;
+                mat.shade_toony = sanitize_f32(st, 0.9);
             }
             if let Some(rc) = mtoon.parametric_rim_color_factor {
-                mat.rim_color = rc;
+                mat.rim_color = sanitize_vec3(rc, [0.0, 0.0, 0.0]);
             }
             if let Some(rp) = mtoon.parametric_rim_fresnel_power_factor {
-                mat.rim_fresnel_power = rp;
+                mat.rim_fresnel_power = sanitize_f32(rp, 1.0).max(0.01);
             }
             if let Some(rl) = mtoon.parametric_rim_lift_factor {
-                mat.rim_lift = rl;
+                mat.rim_lift = sanitize_f32(rl, 0.0);
             }
             if let Some(rlm) = mtoon.rim_lighting_mix_factor {
-                mat.rim_lighting_mix = rlm;
+                mat.rim_lighting_mix = sanitize_f32(rlm, 0.0);
             }
             if let Some(mc) = &mtoon.matcap_texture {
                 mat.matcap_texture = Some(parse_tex_ref(mc, num_textures)?);
-                mat.matcap_factor = mtoon.matcap_factor.unwrap_or([1.0, 1.0, 1.0]);
+                mat.matcap_factor = sanitize_vec3(
+                    mtoon.matcap_factor.unwrap_or([1.0, 1.0, 1.0]),
+                    [1.0, 1.0, 1.0],
+                );
             }
             if let Some(tzw) = mtoon.transparent_with_z_write {
                 mat.z_write = bzw_or(tzw, mat.z_write);
             }
             if let Some(rq_offset) = mtoon.render_queue_offset_number {
-                let base = match mat.alpha_mode {
+                let base: i32 = match mat.alpha_mode {
                     AlphaMode::Opaque => 2000,
                     AlphaMode::Mask => 2450,
                     AlphaMode::Blend if mat.z_write => 2500,
                     AlphaMode::Blend => 3000,
                 };
-                mat.render_queue = base + rq_offset;
+                mat.render_queue = base.saturating_add(rq_offset);
             }
             if let Some(mode) = mtoon.outline_width_mode.as_deref() {
                 mat.outline_width_mode = match mode {
@@ -1090,15 +1159,16 @@ fn parse_materials(
                 };
             }
             if let Some(ow) = mtoon.outline_width_factor {
-                mat.outline_width = ow.max(0.0);
+                mat.outline_width = sanitize_f32(ow, 0.0).max(0.0);
             }
             if let Some(owt) = &mtoon.outline_width_multiply_texture {
                 mat.outline_width_texture = Some(parse_tex_ref(owt, num_textures)?);
             }
             if let Some(oc) = mtoon.outline_color_factor {
-                mat.outline_color = oc;
+                mat.outline_color = sanitize_vec3(oc, [0.0, 0.0, 0.0]);
             }
             if let Some(olm) = mtoon.outline_lighting_mix_factor {
+                let olm = sanitize_f32(olm, 0.0);
                 mat.outline_lighting_mix = olm;
                 mat.outline_color_mode = if olm > 1e-4 {
                     OutlineColorMode::MixedLighting
@@ -1158,52 +1228,61 @@ fn apply_vrm0_material_property(
     if let Some(c) = mp.vector_properties.get("_Color")
         && c.len() >= 4
     {
-        let rgb = srgb_to_linear_rgb([c[0], c[1], c[2]]);
-        mat.base_color_factor = [rgb[0], rgb[1], rgb[2], c[3].clamp(0.0, 1.0)];
+        let rgb = srgb_to_linear_rgb(sanitize_vec3([c[0], c[1], c[2]], [1.0, 1.0, 1.0]));
+        mat.base_color_factor = [
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            sanitize_f32(c[3], 1.0).clamp(0.0, 1.0),
+        ];
     }
     if let Some(sc) = mp.vector_properties.get("_ShadeColor")
         && sc.len() >= 3
     {
-        mat.shade_color = srgb_to_linear_rgb([sc[0], sc[1], sc[2]]);
+        mat.shade_color = srgb_to_linear_rgb(sanitize_vec3([sc[0], sc[1], sc[2]], [1.0, 1.0, 1.0]));
     } else if is_mtoon {
         mat.shade_color = srgb_to_linear_rgb([0.97, 0.81, 0.86]);
     }
     if let Some(rc) = mp.vector_properties.get("_RimColor")
         && rc.len() >= 3
     {
-        mat.rim_color = srgb_to_linear_rgb([rc[0], rc[1], rc[2]]);
+        mat.rim_color = srgb_to_linear_rgb(sanitize_vec3([rc[0], rc[1], rc[2]], [0.0, 0.0, 0.0]));
     }
     if let Some(ec) = mp.vector_properties.get("_EmissionColor")
         && ec.len() >= 3
     {
-        mat.emissive_factor = srgb_to_linear_rgb([ec[0], ec[1], ec[2]]);
+        mat.emissive_factor =
+            srgb_to_linear_rgb(sanitize_vec3([ec[0], ec[1], ec[2]], [0.0, 0.0, 0.0]));
     }
     if let Some(oc) = mp.vector_properties.get("_OutlineColor")
         && oc.len() >= 3
     {
-        mat.outline_color = srgb_to_linear_rgb([oc[0], oc[1], oc[2]]);
+        mat.outline_color =
+            srgb_to_linear_rgb(sanitize_vec3([oc[0], oc[1], oc[2]], [0.0, 0.0, 0.0]));
     }
 
     let fp = &mp.float_properties;
     if let Some(&ss) = fp.get("_ShadeShift") {
-        mat.shade_shift = ss;
+        mat.shade_shift = sanitize_f32(ss, mat.shade_shift);
     }
     if let Some(&st) = fp.get("_ShadeToony") {
-        mat.shade_toony = st;
+        mat.shade_toony = sanitize_f32(st, mat.shade_toony);
     }
     if let Some(&rp) = fp.get("_RimFresnelPower") {
-        mat.rim_fresnel_power = rp.max(0.01);
+        mat.rim_fresnel_power = sanitize_f32(rp, mat.rim_fresnel_power).max(0.01);
     }
     if let Some(&rl) = fp.get("_RimLift") {
-        mat.rim_lift = rl;
+        mat.rim_lift = sanitize_f32(rl, mat.rim_lift);
     }
     if let Some(&rlm) = fp.get("_RimLightingMix") {
-        mat.rim_lighting_mix = rlm;
+        mat.rim_lighting_mix = sanitize_f32(rlm, mat.rim_lighting_mix);
     }
     if let Some(&cutoff) = fp.get("_Cutoff") {
-        mat.alpha_cutoff = cutoff;
+        mat.alpha_cutoff = sanitize_f32(cutoff, mat.alpha_cutoff).clamp(0.0, 1.0);
     }
-    if let Some(&blend) = fp.get("_BlendMode") {
+    if let Some(&blend) = fp.get("_BlendMode")
+        && blend.is_finite()
+    {
         match blend.round() as i32 {
             0 => {
                 mat.alpha_mode = AlphaMode::Opaque;
@@ -1224,10 +1303,14 @@ fn apply_vrm0_material_property(
             _ => {}
         }
     }
-    if let Some(&zw) = fp.get("_ZWrite") {
+    if let Some(&zw) = fp.get("_ZWrite")
+        && zw.is_finite()
+    {
         mat.z_write = zw >= 0.5;
     }
-    if let Some(&cull) = fp.get("_CullMode") {
+    if let Some(&cull) = fp.get("_CullMode")
+        && cull.is_finite()
+    {
         match cull.round() as i32 {
             0 => {
                 mat.double_sided = true;
@@ -1243,7 +1326,9 @@ fn apply_vrm0_material_property(
             }
         }
     }
-    if let Some(&owm) = fp.get("_OutlineWidthMode") {
+    if let Some(&owm) = fp.get("_OutlineWidthMode")
+        && owm.is_finite()
+    {
         mat.outline_width_mode = match owm.round() as i32 {
             1 => OutlineWidthMode::World,
             2 => OutlineWidthMode::Screen,
@@ -1252,13 +1337,16 @@ fn apply_vrm0_material_property(
     }
     if let Some(&ow) = fp.get("_OutlineWidth") {
         // VRM 0.x MToon expresses world outline width in cm (0..1 -> 0..0.01 m).
+        let ow = sanitize_f32(ow, 0.0).max(0.0);
         mat.outline_width = match mat.outline_width_mode {
-            OutlineWidthMode::World => (ow * 0.01).max(0.0),
-            OutlineWidthMode::Screen => (ow * 0.01).max(0.0),
+            OutlineWidthMode::World => ow * 0.01,
+            OutlineWidthMode::Screen => ow * 0.01,
             OutlineWidthMode::None => 0.0,
         };
     }
-    if let Some(&ocm) = fp.get("_OutlineColorMode") {
+    if let Some(&ocm) = fp.get("_OutlineColorMode")
+        && ocm.is_finite()
+    {
         mat.outline_color_mode = if ocm.round() as i32 == 1 {
             OutlineColorMode::MixedLighting
         } else {
@@ -1266,14 +1354,17 @@ fn apply_vrm0_material_property(
         };
     }
     if let Some(&olm) = fp.get("_OutlineLightingMix") {
-        mat.outline_lighting_mix = olm;
+        mat.outline_lighting_mix = sanitize_f32(olm, mat.outline_lighting_mix);
     }
 
     let tex_transform = |key: &str| -> ([f32; 2], [f32; 2]) {
         if let Some(v) = mp.vector_properties.get(key)
             && v.len() >= 4
         {
-            ([v[0], v[1]], [v[2], v[3]])
+            (
+                [sanitize_f32(v[0], 0.0), sanitize_f32(v[1], 0.0)],
+                [sanitize_f32(v[2], 1.0), sanitize_f32(v[3], 1.0)],
+            )
         } else {
             ([0.0, 0.0], [1.0, 1.0])
         }
@@ -1327,13 +1418,13 @@ fn parse_tex_ref(tex: &GltfTextureInfo, num_textures: usize) -> Result<TextureRe
         && let Some(xform) = &ext.khr_texture_transform
     {
         if let Some(offset) = xform.offset {
-            r.uv_offset = offset;
+            r.uv_offset = [sanitize_f32(offset[0], 0.0), sanitize_f32(offset[1], 0.0)];
         }
         if let Some(scale) = xform.scale {
-            r.uv_scale = scale;
+            r.uv_scale = [sanitize_f32(scale[0], 1.0), sanitize_f32(scale[1], 1.0)];
         }
         if let Some(rot) = xform.rotation {
-            r.uv_rotation = rot;
+            r.uv_rotation = sanitize_f32(rot, 0.0);
         }
     }
     Ok(r)
@@ -1516,8 +1607,12 @@ fn parse_vrm0_spring_bones(vrm0: &Vrm0Extension, nodes: &[VrmNode]) -> SpringBon
                 sys.colliders.push(SpringCollider {
                     node: cg.node,
                     shape: ColliderShape::Sphere {
-                        offset: Vec3::new(c.offset.x, c.offset.y, c.offset.z),
-                        radius: c.radius.max(0.0),
+                        offset: Vec3::new(
+                            sanitize_f32(c.offset.x, 0.0),
+                            sanitize_f32(c.offset.y, 0.0),
+                            sanitize_f32(c.offset.z, 0.0),
+                        ),
+                        radius: sanitize_f32(c.radius, 0.0).max(0.0),
                     },
                 });
                 group_colliders.push(idx);
@@ -1529,15 +1624,21 @@ fn parse_vrm0_spring_bones(vrm0: &Vrm0Extension, nodes: &[VrmNode]) -> SpringBon
     }
 
     for bg in &sa.bone_groups {
-        let stiffness = bg.stiffiness.or(bg.stiffness).unwrap_or(1.0).max(0.0);
-        let gravity_power = bg.gravity_power.unwrap_or(0.0);
+        let stiffness = sanitize_f32(bg.stiffiness.or(bg.stiffness).unwrap_or(1.0), 1.0).max(0.0);
+        let gravity_power = sanitize_f32(bg.gravity_power.unwrap_or(0.0), 0.0);
         let gravity_dir = bg
             .gravity_dir
             .as_ref()
-            .map_or(Vec3::new(0.0, -1.0, 0.0), |d| Vec3::new(d.x, d.y, d.z))
+            .map_or(Vec3::new(0.0, -1.0, 0.0), |d| {
+                Vec3::new(
+                    sanitize_f32(d.x, 0.0),
+                    sanitize_f32(d.y, -1.0),
+                    sanitize_f32(d.z, 0.0),
+                )
+            })
             .normalize_or(Vec3::new(0.0, -1.0, 0.0));
-        let drag_force = bg.drag_force.unwrap_or(0.4).clamp(0.0, 1.0);
-        let hit_radius = bg.hit_radius.unwrap_or(0.02).max(0.0);
+        let drag_force = sanitize_f32(bg.drag_force.unwrap_or(0.4), 0.4).clamp(0.0, 1.0);
+        let hit_radius = sanitize_f32(bg.hit_radius.unwrap_or(0.02), 0.02).max(0.0);
         let center = bg
             .center
             .and_then(|c| usize::try_from(c).ok())
@@ -1610,14 +1711,20 @@ fn parse_vrm1_spring_bones(sb: &Vrm1SpringBone, num_nodes: usize) -> SpringBoneS
         }
         let shape = if let Some(s) = &c.shape.sphere {
             ColliderShape::Sphere {
-                offset: s.offset.map_or(Vec3::ZERO, Vec3::from_array),
-                radius: s.radius.unwrap_or(0.0).max(0.0),
+                offset: s.offset.map_or(Vec3::ZERO, |v| {
+                    Vec3::from_array(sanitize_vec3(v, [0.0, 0.0, 0.0]))
+                }),
+                radius: sanitize_f32(s.radius.unwrap_or(0.0), 0.0).max(0.0),
             }
         } else if let Some(cap) = &c.shape.capsule {
             ColliderShape::Capsule {
-                offset: cap.offset.map_or(Vec3::ZERO, Vec3::from_array),
-                tail: cap.tail.map_or(Vec3::ZERO, Vec3::from_array),
-                radius: cap.radius.unwrap_or(0.0).max(0.0),
+                offset: cap.offset.map_or(Vec3::ZERO, |v| {
+                    Vec3::from_array(sanitize_vec3(v, [0.0, 0.0, 0.0]))
+                }),
+                tail: cap.tail.map_or(Vec3::ZERO, |v| {
+                    Vec3::from_array(sanitize_vec3(v, [0.0, 0.0, 0.0]))
+                }),
+                radius: sanitize_f32(cap.radius.unwrap_or(0.0), 0.0).max(0.0),
             }
         } else {
             continue;
@@ -1646,14 +1753,16 @@ fn parse_vrm1_spring_bones(sb: &Vrm1SpringBone, num_nodes: usize) -> SpringBoneS
             }
             joints.push(SpringJoint {
                 node: j.node,
-                hit_radius: j.hit_radius.unwrap_or(0.0).max(0.0),
-                stiffness: j.stiffness.unwrap_or(1.0).max(0.0),
-                gravity_power: j.gravity_power.unwrap_or(0.0),
+                hit_radius: sanitize_f32(j.hit_radius.unwrap_or(0.0), 0.0).max(0.0),
+                stiffness: sanitize_f32(j.stiffness.unwrap_or(1.0), 1.0).max(0.0),
+                gravity_power: sanitize_f32(j.gravity_power.unwrap_or(0.0), 0.0),
                 gravity_dir: j
                     .gravity_dir
-                    .map_or(Vec3::new(0.0, -1.0, 0.0), Vec3::from_array)
+                    .map_or(Vec3::new(0.0, -1.0, 0.0), |v| {
+                        Vec3::from_array(sanitize_vec3(v, [0.0, -1.0, 0.0]))
+                    })
                     .normalize_or(Vec3::new(0.0, -1.0, 0.0)),
-                drag_force: j.drag_force.unwrap_or(0.5).clamp(0.0, 1.0),
+                drag_force: sanitize_f32(j.drag_force.unwrap_or(0.5), 0.5).clamp(0.0, 1.0),
             });
         }
         if joints.len() >= 2 {
@@ -1722,30 +1831,65 @@ fn decode_png_rgba(bytes: &[u8], max_bytes: usize) -> Result<VrmImage> {
     let mut reader = decoder
         .read_info()
         .map_err(|e| Error::Texture(e.to_string()))?;
-    let info = reader.info();
-    let (width, height) = (info.width, info.height);
+    let (width, height, interlaced, out_color_type) = {
+        let info = reader.info();
+        (
+            info.width,
+            info.height,
+            info.interlaced,
+            reader.output_color_type().0,
+        )
+    };
     let rgba_len = check_image_budget(width, height, max_bytes)?;
-    let buf_size = reader
-        .output_buffer_size()
-        .ok_or_else(|| Error::Texture("invalid PNG output size".to_owned()))?;
-    let mut raw = vec![0u8; buf_size];
-    let frame_info = reader
-        .next_frame(&mut raw)
-        .map_err(|e| Error::Texture(e.to_string()))?;
-    let channels = frame_info.color_type.samples();
     let mut rgba = Vec::with_capacity(rgba_len);
-    for y in 0..height as usize {
-        let row = &raw[y * frame_info.line_size..];
-        for x in 0..width as usize {
-            let off = x * channels;
-            let pixel = match row.get(off..off + channels) {
-                Some([r, g, b, a]) => [*r, *g, *b, *a],
-                Some([r, g, b]) => [*r, *g, *b, 255],
-                Some([gray, a]) => [*gray, *gray, *gray, *a],
-                Some([gray]) => [*gray, *gray, *gray, 255],
-                _ => return Err(Error::Texture("unexpected PNG channel count".to_owned())),
-            };
-            rgba.extend_from_slice(&pixel);
+    if !interlaced {
+        let channels = out_color_type.samples();
+        let row_bytes = (width as usize) * channels;
+        while let Some(row) = reader
+            .next_row()
+            .map_err(|e| Error::Texture(e.to_string()))?
+        {
+            let data = row.data();
+            if data.len() < row_bytes {
+                return Err(Error::Texture("truncated PNG scanline".to_owned()));
+            }
+            for x in 0..width as usize {
+                let off = x * channels;
+                let pixel = match &data[off..off + channels] {
+                    [r, g, b, a] => [*r, *g, *b, *a],
+                    [r, g, b] => [*r, *g, *b, 255],
+                    [gray, a] => [*gray, *gray, *gray, *a],
+                    [gray] => [*gray, *gray, *gray, 255],
+                    _ => return Err(Error::Texture("unexpected PNG channel count".to_owned())),
+                };
+                rgba.extend_from_slice(&pixel);
+            }
+        }
+        if rgba.len() != rgba_len {
+            return Err(Error::Texture("incomplete PNG scanlines".to_owned()));
+        }
+    } else {
+        let buf_size = reader
+            .output_buffer_size()
+            .ok_or_else(|| Error::Texture("invalid PNG output size".to_owned()))?;
+        let mut raw = vec![0u8; buf_size];
+        let frame_info = reader
+            .next_frame(&mut raw)
+            .map_err(|e| Error::Texture(e.to_string()))?;
+        let channels = frame_info.color_type.samples();
+        for y in 0..height as usize {
+            let row = &raw[y * frame_info.line_size..];
+            for x in 0..width as usize {
+                let off = x * channels;
+                let pixel = match row.get(off..off + channels) {
+                    Some([r, g, b, a]) => [*r, *g, *b, *a],
+                    Some([r, g, b]) => [*r, *g, *b, 255],
+                    Some([gray, a]) => [*gray, *gray, *gray, *a],
+                    Some([gray]) => [*gray, *gray, *gray, 255],
+                    _ => return Err(Error::Texture("unexpected PNG channel count".to_owned())),
+                };
+                rgba.extend_from_slice(&pixel);
+            }
         }
     }
     Ok(VrmImage {
@@ -1866,17 +2010,13 @@ fn parse_primitive(
 
     let has_skinning =
         prim.attributes.contains_key("JOINTS_0") && prim.attributes.contains_key("WEIGHTS_0");
-    let joints = if let Some(&j_acc) = prim.attributes.get("JOINTS_0") {
+    let (joints, weights) = if has_skinning {
+        let j_acc = prim.attributes["JOINTS_0"];
         let j = read_accessor_joints(accessors, buffer_views, bin, j_acc)?;
         if j.len() != vertex_count {
             return Err(Error::Invalid("JOINTS_0 count does not match POSITION"));
         }
-        j
-    } else {
-        vec![[0, 0, 0, 0]; vertex_count]
-    };
-
-    let weights = if let Some(&w_acc) = prim.attributes.get("WEIGHTS_0") {
+        let w_acc = prim.attributes["WEIGHTS_0"];
         let mut w = read_accessor_weights(accessors, buffer_views, bin, w_acc)?;
         if w.len() != vertex_count {
             return Err(Error::Invalid("WEIGHTS_0 count does not match POSITION"));
@@ -1893,9 +2033,9 @@ fn parse_primitive(
                 *v = [1.0, 0.0, 0.0, 0.0];
             }
         }
-        w
+        (j, w)
     } else {
-        vec![[1.0, 0.0, 0.0, 0.0]; vertex_count]
+        (Vec::new(), Vec::new())
     };
 
     let mut indices = if let Some(idx_acc) = prim.indices {
@@ -1922,23 +2062,23 @@ fn parse_primitive(
             if d.len() != vertex_count {
                 return Err(Error::Invalid("morph target POSITION count mismatch"));
             }
-            d
+            Some(d)
         } else {
-            vec![[0.0, 0.0, 0.0]; vertex_count]
+            None
         };
         let norm_deltas = if let Some(&acc) = target.get("NORMAL") {
             let d = read_accessor_vec3(accessors, buffer_views, bin, acc)?;
             if d.len() != vertex_count {
                 return Err(Error::Invalid("morph target NORMAL count mismatch"));
             }
-            d
+            Some(d)
         } else {
-            vec![[0.0, 0.0, 0.0]; vertex_count]
+            None
         };
         let mut deltas = Vec::new();
         for i in 0..vertex_count {
-            let p = pos_deltas[i];
-            let n = norm_deltas[i];
+            let p = pos_deltas.as_ref().map_or([0.0, 0.0, 0.0], |d| d[i]);
+            let n = norm_deltas.as_ref().map_or([0.0, 0.0, 0.0], |d| d[i]);
             let p_sq = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
             let n_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
             if p_sq > 1e-12 || n_sq > 1e-12 {
@@ -1949,6 +2089,7 @@ fn parse_primitive(
                 });
             }
         }
+        deltas.shrink_to_fit();
         morph_targets.push(MorphTarget { deltas });
     }
 
@@ -2156,18 +2297,35 @@ fn read_accessor_vec2(
     let acc = accessors
         .get(acc_idx)
         .ok_or(Error::Invalid("accessor index out of bounds"))?;
-    if acc.kind != "VEC2" || acc.component_type != 5126 {
-        return Err(Error::Invalid("expected VEC2 f32 accessor"));
+    if acc.kind != "VEC2" {
+        return Err(Error::Invalid("expected VEC2 accessor"));
     }
-    let stride = accessor_element_stride(acc, buffer_views, 8)?;
+    let elem_size = match acc.component_type {
+        5126 => 8,
+        5123 => 4,
+        5121 => 2,
+        _ => return Err(Error::Invalid("TEXCOORD_0 must be f32, u16, or u8")),
+    };
+    let stride = accessor_element_stride(acc, buffer_views, elem_size)?;
     let mut out = vec![[0.0_f32; 2]; acc.count];
-    if let Some(bytes) = accessor_base_slice(acc, buffer_views, bin, 8, stride)? {
+    if let Some(bytes) = accessor_base_slice(acc, buffer_views, bin, elem_size, stride)? {
         for (i, dst) in out.iter_mut().enumerate() {
             let off = i * stride;
-            *dst = [
-                read_f32_clean(&bytes[off..off + 4]),
-                read_f32_clean(&bytes[off + 4..off + 8]),
-            ];
+            *dst = match acc.component_type {
+                5126 => [
+                    read_f32_clean(&bytes[off..off + 4]),
+                    read_f32_clean(&bytes[off + 4..off + 8]),
+                ],
+                5123 => [
+                    f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]])) / 65535.0,
+                    f32::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])) / 65535.0,
+                ],
+                5121 => [
+                    f32::from(bytes[off]) / 255.0,
+                    f32::from(bytes[off + 1]) / 255.0,
+                ],
+                _ => unreachable!(),
+            };
         }
     }
     Ok(out)
@@ -2894,5 +3052,102 @@ mod tests {
         assert_eq!(d.vertex, 2);
         assert_eq!(d.position, [0.0, 0.5, 0.0]);
         assert_eq!(model.expressions[0].preset, Some(ExpressionPreset::Aa));
+    }
+
+    fn minimal_1x1_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[200, 100, 50, 255]).unwrap();
+        drop(writer);
+        out
+    }
+
+    #[test]
+    fn referenced_image_indices_release_cpu_images_and_normalized_uvs() {
+        let png_bytes = minimal_1x1_png();
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // UVs as normalized u8 (componentType 5121) and normalized u16 (componentType 5123).
+        let uv_u8_off = bin.len();
+        bin.extend_from_slice(&[0u8, 255, 128, 0, 255, 255, 0, 0]); // padded to 8
+        let uv_u16_off = bin.len();
+        for u in [0u16, 65535, 32768, 0, 65535, 65535] {
+            bin.extend_from_slice(&u.to_le_bytes());
+        }
+        let img0_off = bin.len();
+        bin.extend_from_slice(&png_bytes);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let img1_off = bin.len();
+        bin.extend_from_slice(&png_bytes);
+
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": {uv_u8_off}, "byteLength": 6}},
+                    {{"buffer": 0, "byteOffset": {uv_u16_off}, "byteLength": 12}},
+                    {{"buffer": 0, "byteOffset": {img0_off}, "byteLength": {}}},
+                    {{"buffer": 0, "byteOffset": {img1_off}, "byteLength": {}}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC2"}},
+                    {{"bufferView": 2, "componentType": 5123, "count": 3, "type": "VEC2"}}
+                ],
+                "images": [
+                    {{"bufferView": 3, "mimeType": "image/png"}},
+                    {{"bufferView": 4, "mimeType": "image/png"}}
+                ],
+                "textures": [{{"source": 0}}, {{"source": 1}}],
+                "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}],
+                "meshes": [{{"primitives": [
+                    {{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "material": 0}},
+                    {{"attributes": {{"POSITION": 0, "TEXCOORD_0": 2}}, "material": 0}}
+                ]}}],
+                "nodes": [{{"mesh": 0}}],
+                "scenes": [{{"nodes": [0]}}],
+                "extensions": {{"VRMC_vrm": {{
+                    "specVersion": "1.0",
+                    "humanoid": {{"humanBones": {{"hips": {{"node": 0}}, "head": {{"node": 0}}}}}}
+                }}}}
+            }}"#,
+            bin.len(),
+            png_bytes.len(),
+            png_bytes.len()
+        );
+        let glb = pack_glb(&json, &bin);
+        let mut model = VrmModel::from_glb_bytes(&glb).unwrap();
+        assert_eq!(model.referenced_image_indices(), vec![true, false]);
+
+        let uv8 = &model.meshes[0].primitives[0].uvs;
+        assert!((uv8[0][0] - 0.0).abs() < 1e-5 && (uv8[0][1] - 1.0).abs() < 1e-5);
+        assert!((uv8[1][0] - 128.0 / 255.0).abs() < 1e-4 && (uv8[1][1] - 0.0).abs() < 1e-5);
+
+        let uv16 = &model.meshes[0].primitives[1].uvs;
+        assert!((uv16[0][0] - 0.0).abs() < 1e-5 && (uv16[0][1] - 1.0).abs() < 1e-5);
+        assert!((uv16[1][0] - 32768.0 / 65535.0).abs() < 1e-4);
+
+        model.release_cpu_images();
+        assert!(model.images.iter().all(|img| img.rgba.is_empty()));
+        assert_eq!(model.images[0].width, 1);
+
+        let rig = crate::rig::RigState::new(&model);
+        let mut frame = sylphira::Frame {
+            width: 32,
+            height: 32,
+            pixels: vec![0; 32 * 32 * 4],
+        };
+        crate::raster::render_to_frame(&model, &rig, crate::rig::VrmFraming::Full, &mut frame);
     }
 }

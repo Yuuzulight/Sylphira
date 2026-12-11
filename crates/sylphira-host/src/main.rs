@@ -460,6 +460,7 @@ impl WindowState {
                     config.height,
                     GpuOptions {
                         msaa_samples: opts.msaa_samples,
+                        ..GpuOptions::default()
                     },
                 )?;
                 if let Some(vtube) = avatar.vtube_config() {
@@ -496,6 +497,7 @@ impl WindowState {
                     config.height,
                     VrmGpuOptions {
                         msaa_samples: opts.msaa_samples,
+                        ..VrmGpuOptions::default()
                     },
                 )?;
                 (

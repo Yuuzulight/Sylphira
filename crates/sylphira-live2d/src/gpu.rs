@@ -24,21 +24,38 @@ const MASK_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 pub struct GpuOptions {
     /// MSAA sample count for color rendering (`1` or `4`).
     pub msaa_samples: u32,
+    /// Optional cap for uploaded GPU atlas dimensions (`64..=8192`).
+    pub max_texture_dimension: Option<u32>,
 }
 
 impl Default for GpuOptions {
     fn default() -> Self {
-        Self { msaa_samples: 1 }
+        Self {
+            msaa_samples: 1,
+            max_texture_dimension: None,
+        }
     }
 }
 
 impl GpuOptions {
+    /// Sets the optional GPU atlas dimension cap (`64..=8192`).
+    pub fn with_max_texture_dimension(mut self, max_texture_dimension: Option<u32>) -> Self {
+        self.max_texture_dimension = max_texture_dimension;
+        self
+    }
+
     fn validate(self) -> Result<()> {
-        if matches!(self.msaa_samples, 1 | 4) {
-            Ok(())
-        } else {
-            Err(Error::Invalid("GPU MSAA sample count must be 1 or 4"))
+        if !matches!(self.msaa_samples, 1 | 4) {
+            return Err(Error::Invalid("GPU MSAA sample count must be 1 or 4"));
         }
+        if let Some(dim) = self.max_texture_dimension
+            && !(64..=8192).contains(&dim)
+        {
+            return Err(Error::Invalid(
+                "GPU max texture dimension must be in 64..=8192",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -133,6 +150,7 @@ pub(crate) struct Renderer {
     offscreen_vertices: Vec<Option<u32>>,
     vertex_buffer: Buffer,
     index_buffer: Buffer,
+    max_texture_dimension: Option<u32>,
 }
 
 /// A Live2D model with uploaded mipmapped textures and reusable frame surfaces.
@@ -159,7 +177,14 @@ impl GpuAvatar {
             metadata,
             vtube_config,
         } = model;
-        let renderer = Renderer::new(&textures, device, queue, width, height)?;
+        let renderer = Renderer::new_owned(
+            textures,
+            device,
+            queue,
+            width,
+            height,
+            GpuOptions::default(),
+        )?;
         Ok(Self {
             model,
             metadata,
@@ -183,8 +208,7 @@ impl GpuAvatar {
             metadata,
             vtube_config,
         } = model;
-        let renderer =
-            Renderer::new_with_options(&textures, device, queue, width, height, options)?;
+        let renderer = Renderer::new_owned(textures, device, queue, width, height, options)?;
         Ok(Self {
             model,
             metadata,
@@ -373,6 +397,7 @@ impl GpuAvatar {
 }
 
 impl Renderer {
+    #[cfg(test)]
     pub fn new(
         textures: &[Atlas],
         device: &Device,
@@ -390,8 +415,27 @@ impl Renderer {
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_options(
         textures: &[Atlas],
+        device: &Device,
+        queue: &Queue,
+        width: u32,
+        height: u32,
+        options: GpuOptions,
+    ) -> Result<Self> {
+        Self::new_from_iter(
+            textures.iter().map(Atlas::image),
+            device,
+            queue,
+            width,
+            height,
+            options,
+        )
+    }
+
+    pub(crate) fn new_owned(
+        textures: Vec<Atlas>,
         device: &Device,
         queue: &Queue,
         width: u32,
@@ -411,6 +455,90 @@ impl Renderer {
                 },
             ],
         });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Live2D atlas sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let mut atlases = Vec::with_capacity(textures.len());
+        for atlas in textures {
+            let (w, h, px) = atlas.image();
+            let bg = upload_atlas(
+                device,
+                queue,
+                &atlas_layout,
+                &sampler,
+                w,
+                h,
+                px,
+                options.max_texture_dimension,
+            )?;
+            drop(atlas);
+            let sub = queue.submit([]);
+            let _ = device.poll(PollType::wait_for(sub));
+            atlases.push(bg);
+        }
+        Self::finish_init(device, queue, atlas_layout, atlases, width, height, options)
+    }
+
+    #[cfg(test)]
+    fn new_from_iter<'a>(
+        textures: impl Iterator<Item = (usize, usize, &'a [[u8; 4]])>,
+        device: &Device,
+        queue: &Queue,
+        width: u32,
+        height: u32,
+        options: GpuOptions,
+    ) -> Result<Self> {
+        options.validate()?;
+        let atlas_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Live2D atlas"),
+            entries: &[
+                texture_binding(0, true),
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("Live2D atlas sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let atlases = textures
+            .map(|(w, h, px)| {
+                upload_atlas(
+                    device,
+                    queue,
+                    &atlas_layout,
+                    &sampler,
+                    w,
+                    h,
+                    px,
+                    options.max_texture_dimension,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::finish_init(device, queue, atlas_layout, atlases, width, height, options)
+    }
+
+    fn finish_init(
+        device: &Device,
+        queue: &Queue,
+        _atlas_layout: BindGroupLayout,
+        atlases: Vec<BindGroup>,
+        width: u32,
+        height: u32,
+        options: GpuOptions,
+    ) -> Result<Self> {
+        let atlas_layout = &_atlas_layout;
         let mask_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Live2D single texture"),
             entries: &[texture_binding(0, false)],
@@ -427,27 +555,16 @@ impl Renderer {
             height,
             options.msaa_samples,
         )?;
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("Live2D atlas sampler"),
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: FilterMode::Linear,
-            ..Default::default()
-        });
-        let atlases = textures
-            .iter()
-            .map(|texture| upload_atlas(device, queue, &atlas_layout, &sampler, texture))
-            .collect::<Result<_>>()?;
         let shader = device.create_shader_module(include_wgsl!("live2d.wgsl"));
 
         let plain_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Live2D atlas pipeline layout"),
-            bind_group_layouts: &[&atlas_layout],
+            bind_group_layouts: &[atlas_layout],
             push_constant_ranges: &[],
         });
         let clipped_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Live2D clipped pipeline layout"),
-            bind_group_layouts: &[&atlas_layout, &compositor_layout],
+            bind_group_layouts: &[atlas_layout, &compositor_layout],
             push_constant_ranges: &[],
         });
         let offscreen_plain_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -607,12 +724,14 @@ impl Renderer {
             offscreen_vertices: Vec::new(),
             vertex_buffer: mesh_buffer(device, 4096, BufferUsages::VERTEX),
             index_buffer: mesh_buffer(device, 4096, BufferUsages::INDEX),
+            max_texture_dimension: options.max_texture_dimension,
         })
     }
 
     pub fn options(&self) -> GpuOptions {
         GpuOptions {
             msaa_samples: self.target.msaa_samples,
+            max_texture_dimension: self.max_texture_dimension,
         }
     }
 
@@ -1220,19 +1339,32 @@ fn texture_binding(binding: u32, filterable: bool) -> BindGroupLayoutEntry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_atlas(
     device: &Device,
     queue: &Queue,
     layout: &BindGroupLayout,
     sampler: &Sampler,
-    atlas: &Atlas,
+    mut width: usize,
+    mut height: usize,
+    pixels: &[[u8; 4]],
+    max_dimension: Option<u32>,
 ) -> Result<BindGroup> {
-    let (mut width, mut height, pixels) = atlas.image();
+    let mut pixels = Cow::Borrowed(pixels);
+    if let Some(cap) = max_dimension {
+        let cap = cap as usize;
+        while width.max(height) > cap && (width > 1 || height > 1) {
+            let next_width = (width / 2).max(1);
+            let next_height = (height / 2).max(1);
+            pixels = Cow::Owned(downsample(&pixels, width, height, next_width, next_height));
+            width = next_width;
+            height = next_height;
+        }
+    }
     let limit = device.limits().max_texture_dimension_2d as usize;
     if width.max(height) > limit {
         return Err(Error::Invalid("atlas exceeds the device texture limit"));
     }
-    let mut pixels = Cow::Borrowed(pixels);
     let levels = width.max(height).ilog2() + 1;
     let usage = TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
     let extent = |width: usize, height: usize| Extent3d {
@@ -1846,7 +1978,21 @@ mod tests {
                 &queue,
                 4,
                 4,
-                GpuOptions { msaa_samples: 2 }
+                GpuOptions {
+                    msaa_samples: 2,
+                    ..GpuOptions::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            Renderer::new_with_options(
+                &textures,
+                &device,
+                &queue,
+                4,
+                4,
+                GpuOptions::default().with_max_texture_dimension(Some(32)),
             )
             .is_err()
         );
@@ -1860,6 +2006,7 @@ mod tests {
                 4,
                 GpuOptions {
                     msaa_samples: samples,
+                    ..GpuOptions::default()
                 },
             )
             .unwrap();

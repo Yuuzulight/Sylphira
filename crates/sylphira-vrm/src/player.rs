@@ -65,6 +65,7 @@ pub struct VrmPlayer {
     preset_indices: HashMap<ExpressionPreset, Vec<usize>>,
     name_indices: HashMap<String, usize>,
     expression_weights: Vec<f32>,
+    target_weights: Vec<f32>,
     mesh_morph_weights: Vec<Vec<f32>>,
     bone_deltas: Vec<(HumanoidBone, Quat)>,
     time: f32,
@@ -116,6 +117,7 @@ impl VrmPlayer {
             preset_indices,
             name_indices,
             expression_weights: vec![0.0; model.expressions.len()],
+            target_weights: vec![0.0; model.expressions.len()],
             mesh_morph_weights,
             bone_deltas: Vec::with_capacity(16),
             time: 0.0,
@@ -204,54 +206,40 @@ impl VrmPlayer {
         self.time += dt;
 
         // 1. Target expression weights from manual override or AvatarState.
-        let mut target_weights = vec![0.0_f32; model.expressions.len()];
-        let mut add_preset = |preset: ExpressionPreset, weight: f32| {
-            if let Some(list) = self.preset_indices.get(&preset) {
-                for &idx in list {
-                    target_weights[idx] = (target_weights[idx] + weight).clamp(0.0, 1.0);
+        self.target_weights.resize(model.expressions.len(), 0.0);
+        self.target_weights.fill(0.0);
+        for (idx, exp) in model.expressions.iter().enumerate() {
+            let weight = if let Some(name_key) = &self.manual_expression {
+                if self.name_indices.get(name_key).copied() == Some(idx) {
+                    1.0
+                } else {
+                    0.0
                 }
-            }
-        };
-
-        if let Some(name_key) = &self.manual_expression {
-            if let Some(&idx) = self.name_indices.get(name_key) {
-                target_weights[idx] = 1.0;
-            }
-        } else {
-            match self.state {
-                AvatarState::Idle
-                | AvatarState::Talking
-                | AvatarState::Listening
-                | AvatarState::Waiting => {
-                    add_preset(ExpressionPreset::Neutral, 1.0);
+            } else if let Some(preset) = exp.preset {
+                match (self.state, preset) {
+                    (
+                        AvatarState::Idle
+                        | AvatarState::Talking
+                        | AvatarState::Listening
+                        | AvatarState::Waiting
+                        | AvatarState::Working,
+                        ExpressionPreset::Neutral,
+                    ) => 1.0,
+                    (AvatarState::Thinking, ExpressionPreset::Neutral) => 0.85,
+                    (AvatarState::Excited, ExpressionPreset::Happy) => 1.0,
+                    (AvatarState::Sad, ExpressionPreset::Sad) => 1.0,
+                    (AvatarState::Angry, ExpressionPreset::Angry) => 1.0,
+                    (AvatarState::Disgusted, ExpressionPreset::Angry) => 0.6,
+                    (AvatarState::Disgusted, ExpressionPreset::Sad) => 0.35,
+                    (AvatarState::Done, ExpressionPreset::Relaxed) => 0.85,
+                    (AvatarState::Done, ExpressionPreset::Happy) => 0.25,
+                    (AvatarState::Dreaming, ExpressionPreset::Relaxed) => 0.9,
+                    _ => 0.0,
                 }
-                AvatarState::Working => {
-                    add_preset(ExpressionPreset::Neutral, 1.0);
-                }
-                AvatarState::Thinking => {
-                    add_preset(ExpressionPreset::Neutral, 0.85);
-                }
-                AvatarState::Excited => {
-                    add_preset(ExpressionPreset::Happy, 1.0);
-                }
-                AvatarState::Sad => {
-                    add_preset(ExpressionPreset::Sad, 1.0);
-                }
-                AvatarState::Angry => {
-                    add_preset(ExpressionPreset::Angry, 1.0);
-                }
-                AvatarState::Disgusted => {
-                    add_preset(ExpressionPreset::Angry, 0.6);
-                    add_preset(ExpressionPreset::Sad, 0.35);
-                }
-                AvatarState::Done => {
-                    add_preset(ExpressionPreset::Relaxed, 0.85);
-                    add_preset(ExpressionPreset::Happy, 0.25);
-                }
-                AvatarState::Dreaming => {
-                    add_preset(ExpressionPreset::Relaxed, 0.9);
-                }
-            }
+            } else {
+                0.0
+            };
+            self.target_weights[idx] = weight;
         }
 
         // Smooth expression crossfading.
@@ -259,7 +247,7 @@ impl VrmPlayer {
         for (cur, &tgt) in self
             .expression_weights
             .iter_mut()
-            .zip(target_weights.iter())
+            .zip(self.target_weights.iter())
         {
             *cur = damp(*cur, tgt, exp_tau, dt);
         }
@@ -270,6 +258,7 @@ impl VrmPlayer {
         let mut block_mouth = false;
         let mut blend_mouth_scale = 1.0_f32;
         let mut block_look = false;
+        let mut blend_look_scale = 1.0_f32;
 
         let happy_weight = self
             .preset_indices
@@ -285,21 +274,28 @@ impl VrmPlayer {
         }
 
         for (exp, &w) in model.expressions.iter().zip(self.expression_weights.iter()) {
-            if w <= 0.1 {
+            let eff = if exp.is_binary {
+                if w > 0.5 { 1.0 } else { 0.0 }
+            } else {
+                w
+            };
+            if eff <= 0.1 {
                 continue;
             }
             match exp.override_blink {
                 OverrideType::Block => block_blink = true,
-                OverrideType::Blend => blend_blink_scale *= (1.0 - w).clamp(0.0, 1.0),
+                OverrideType::Blend => blend_blink_scale *= (1.0 - eff).clamp(0.0, 1.0),
                 OverrideType::None => {}
             }
             match exp.override_mouth {
                 OverrideType::Block => block_mouth = true,
-                OverrideType::Blend => blend_mouth_scale *= (1.0 - w).clamp(0.0, 1.0),
+                OverrideType::Blend => blend_mouth_scale *= (1.0 - eff).clamp(0.0, 1.0),
                 OverrideType::None => {}
             }
-            if exp.override_look_at == OverrideType::Block {
-                block_look = true;
+            match exp.override_look_at {
+                OverrideType::Block => block_look = true,
+                OverrideType::Blend => blend_look_scale *= (1.0 - eff).clamp(0.0, 1.0),
+                OverrideType::None => {}
             }
         }
 
@@ -405,7 +401,12 @@ impl VrmPlayer {
         };
 
         for (idx, &w) in self.expression_weights.iter().enumerate() {
-            apply_exp(idx, w);
+            let eff = if model.expressions[idx].is_binary {
+                if w > 0.5 { 1.0 } else { 0.0 }
+            } else {
+                w
+            };
+            apply_exp(idx, eff);
         }
 
         if total_blink > 1e-4 {
@@ -477,7 +478,10 @@ impl VrmPlayer {
         let (look_x, look_y) = if block_look {
             (0.0, 0.0)
         } else {
-            (self.smoothed_look[0], self.smoothed_look[1])
+            (
+                self.smoothed_look[0] * blend_look_scale,
+                self.smoothed_look[1] * blend_look_scale,
+            )
         };
 
         let head_yaw = idle_yaw + state_yaw + look_x * 0.18;
@@ -610,5 +614,143 @@ impl Avatar for VrmAvatar {
             .step(&self.model, &mut self.rig, elapsed.as_secs_f32());
         raster::render_to_frame(&self.model, &self.rig, self.framing, &mut self.frame);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::{
+        MorphDelta, MorphTarget, VrmExpression, VrmMesh, VrmNode, VrmPrimitive, VrmVersion,
+    };
+    use crate::math::Vec3;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn binary_expression_snaps_weight_and_blend_look_at_scales_gaze() {
+        let model = VrmModel {
+            version: VrmVersion::Vrm1,
+            nodes: vec![
+                VrmNode {
+                    name: "hips".into(),
+                    parent: None,
+                    children: vec![1, 2],
+                    rest_translation: Vec3::new(0.0, 0.9, 0.0),
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                    mesh: None,
+                    skin: None,
+                },
+                VrmNode {
+                    name: "head".into(),
+                    parent: Some(0),
+                    children: vec![],
+                    rest_translation: Vec3::new(0.0, 0.5, 0.0),
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                    mesh: Some(0),
+                    skin: None,
+                },
+                VrmNode {
+                    name: "leftEye".into(),
+                    parent: Some(0),
+                    children: vec![],
+                    rest_translation: Vec3::new(0.05, 0.55, 0.05),
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                    mesh: None,
+                    skin: None,
+                },
+            ],
+            scene_roots: vec![0],
+            meshes: vec![VrmMesh {
+                name: "face".into(),
+                primitives: vec![VrmPrimitive {
+                    material: None,
+                    positions: vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    uvs: vec![[0.0, 0.0]; 3],
+                    joints: Vec::new(),
+                    weights: Vec::new(),
+                    indices: vec![0, 1, 2],
+                    morph_targets: vec![MorphTarget {
+                        deltas: vec![MorphDelta {
+                            vertex: 0,
+                            position: [0.0, 0.2, 0.0],
+                            normal: [0.0, 0.0, 0.0],
+                        }],
+                    }],
+                    has_skinning: false,
+                }],
+            }],
+            skins: Vec::new(),
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            humanoid_bones: BTreeMap::from([
+                (HumanoidBone::Hips, 0),
+                (HumanoidBone::Head, 1),
+                (HumanoidBone::LeftEye, 2),
+            ]),
+            expressions: vec![VrmExpression {
+                name: "happy".into(),
+                preset: Some(ExpressionPreset::Happy),
+                binds: vec![crate::loader::MorphTargetBind {
+                    mesh: 0,
+                    target_index: 0,
+                    weight: 1.0,
+                }],
+                is_binary: true,
+                override_blink: OverrideType::None,
+                override_look_at: OverrideType::Blend,
+                override_mouth: OverrideType::None,
+            }],
+            spring_bones: Default::default(),
+        };
+
+        let mut rig = RigState::new(&model);
+        let mut player = VrmPlayer::from_model(&model);
+        player.set_look_at(1.0, 0.0);
+        // Step in Idle: full look-at weight on LeftEye, morph weight stays 0.0.
+        for _ in 0..20 {
+            player.step(&model, &mut rig, 0.02);
+        }
+        assert_eq!(rig.mesh_morph_weight(0, 0), 0.0);
+        let look_idle = player
+            .bone_deltas
+            .iter()
+            .find(|(b, _)| *b == HumanoidBone::LeftEye)
+            .unwrap()
+            .1;
+        assert!(
+            look_idle.y.abs() > 0.03,
+            "expected active look_at yaw in Idle, got {look_idle:?}"
+        );
+
+        // Activate Excited -> Happy (is_binary = true, override_look_at = Blend).
+        player.set_state(AvatarState::Excited);
+        // Very small step -> crossfade <= 0.5 -> binary morph stays 0.0.
+        player.step(&model, &mut rig, 0.01);
+        assert!(
+            rig.mesh_morph_weight(0, 0) == 0.0,
+            "is_binary should stay 0 below 0.5, got {}",
+            rig.mesh_morph_weight(0, 0)
+        );
+        // Step until > 0.5 -> snaps to 1.0 and look-at is attenuated to 0.
+        for _ in 0..20 {
+            player.step(&model, &mut rig, 0.02);
+        }
+        assert_eq!(rig.mesh_morph_weight(0, 0), 1.0);
+        let look_after = player
+            .bone_deltas
+            .iter()
+            .find(|(b, _)| *b == HumanoidBone::LeftEye)
+            .unwrap()
+            .1;
+        // Blend with Happy eff=1.0 zeros out user look_x, leaving only idle sway.
+        assert!(
+            look_after.y.abs() < 0.02,
+            "expected look_at blended down, got {look_after:?}"
+        );
     }
 }

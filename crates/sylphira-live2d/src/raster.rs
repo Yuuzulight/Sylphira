@@ -38,16 +38,18 @@ impl Texture {
         );
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().map_err(Error::Texture)?;
-        let info = reader.info();
-        let (width, height) = (info.width as usize, info.height as usize);
+        let (width, height, interlaced, out_color_type) = {
+            let info = reader.info();
+            (
+                info.width as usize,
+                info.height as usize,
+                info.interlaced,
+                reader.output_color_type().0,
+            )
+        };
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
             return Err(Error::Invalid("model textures exceed the size limit"));
         }
-        let size = reader
-            .output_buffer_size()
-            .ok_or(Error::Invalid("invalid texture size"))?;
-        let mut decoded = vec![0; size];
-        let info = reader.next_frame(&mut decoded).map_err(Error::Texture)?;
         let divisor = if width.max(height) > 4096 { 2 } else { 1 };
         let output_width = width.div_ceil(divisor);
         let output_height = height.div_ceil(divisor);
@@ -56,41 +58,68 @@ impl Texture {
                 "model textures exceed the decoded memory limit",
             ));
         }
-        let channels = info.color_type.samples();
-        let sample = |x: usize, y: usize| -> [u8; 4] {
-            let offset = y * info.line_size + x * channels;
-            let [r, g, b, alpha] = match decoded[offset..offset + channels] {
-                [r, g, b, a] => [r, g, b, a],
-                [r, g, b] => [r, g, b, 255],
-                [gray, a] => [gray, gray, gray, a],
-                [gray] => [gray, gray, gray, 255],
+        let premul = |channels: &[u8]| -> [u8; 4] {
+            let [r, g, b, alpha] = match channels {
+                [r, g, b, a] => [*r, *g, *b, *a],
+                [r, g, b] => [*r, *g, *b, 255],
+                [gray, a] => [*gray, *gray, *gray, *a],
+                [gray] => [*gray, *gray, *gray, 255],
                 _ => unreachable!("normalized PNG channels"),
             };
             let premultiply = |value: u8| ((u16::from(value) * u16::from(alpha) + 127) / 255) as u8;
             [premultiply(b), premultiply(g), premultiply(r), alpha]
         };
         let mut pixels = Vec::with_capacity(output_width * output_height);
-        for y in 0..output_height {
-            for x in 0..output_width {
-                let left = x * divisor;
-                let top = y * divisor;
-                let pixel = if divisor == 1 {
-                    sample(left, top)
-                } else {
-                    let right = (left + 1).min(width - 1);
-                    let bottom = (top + 1).min(height - 1);
-                    let corners = [
-                        sample(left, top),
-                        sample(right, top),
-                        sample(left, bottom),
-                        sample(right, bottom),
-                    ];
-                    std::array::from_fn(|channel| {
-                        let sum: u16 = corners.iter().map(|pixel| u16::from(pixel[channel])).sum();
-                        ((sum + 2) / 4) as u8
-                    })
-                };
-                pixels.push(pixel);
+        if !interlaced && divisor == 1 {
+            let channels = out_color_type.samples();
+            let row_bytes = width * channels;
+            while let Some(row) = reader.next_row().map_err(Error::Texture)? {
+                let data = row.data();
+                if data.len() < row_bytes {
+                    return Err(Error::Invalid("truncated PNG scanline"));
+                }
+                for x in 0..width {
+                    let off = x * channels;
+                    pixels.push(premul(&data[off..off + channels]));
+                }
+            }
+            if pixels.len() != output_width * output_height {
+                return Err(Error::Invalid("incomplete PNG scanlines"));
+            }
+        } else {
+            let size = reader
+                .output_buffer_size()
+                .ok_or(Error::Invalid("invalid texture size"))?;
+            let mut decoded = vec![0; size];
+            let info = reader.next_frame(&mut decoded).map_err(Error::Texture)?;
+            let channels = info.color_type.samples();
+            let sample = |x: usize, y: usize| -> [u8; 4] {
+                let offset = y * info.line_size + x * channels;
+                premul(&decoded[offset..offset + channels])
+            };
+            for y in 0..output_height {
+                for x in 0..output_width {
+                    let left = x * divisor;
+                    let top = y * divisor;
+                    let pixel = if divisor == 1 {
+                        sample(left, top)
+                    } else {
+                        let right = (left + 1).min(width - 1);
+                        let bottom = (top + 1).min(height - 1);
+                        let corners = [
+                            sample(left, top),
+                            sample(right, top),
+                            sample(left, bottom),
+                            sample(right, bottom),
+                        ];
+                        std::array::from_fn(|channel| {
+                            let sum: u16 =
+                                corners.iter().map(|pixel| u16::from(pixel[channel])).sum();
+                            ((sum + 2) / 4) as u8
+                        })
+                    };
+                    pixels.push(pixel);
+                }
             }
         }
         Ok(Self {

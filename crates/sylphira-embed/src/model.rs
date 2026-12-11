@@ -6,9 +6,14 @@ use std::time::Duration;
 use crate::wire::{Format, Framing};
 use crate::{MAX_DIMENSION, STEP_INTERVAL};
 use sylphira::{Avatar, AvatarState, Frame, LipSync, SpriteAvatar, StaticAvatar};
-use sylphira_live2d::{CanvasRect, Live2dModel, Live2dPlayer, LoadLimits, gpu::GpuAvatar};
+use sylphira_live2d::{
+    CanvasRect, Live2dModel, Live2dPlayer, LoadLimits,
+    gpu::{GpuAvatar, GpuOptions as Live2dGpuOptions},
+};
 use sylphira_vrm::{
-    RigState, VrmFraming, VrmLoadLimits, VrmModel, VrmPlayer, gpu::GpuVrmAvatar, raster,
+    RigState, VrmFraming, VrmLoadLimits, VrmModel, VrmPlayer,
+    gpu::{GpuOptions as VrmGpuOptions, GpuVrmAvatar},
+    raster,
 };
 
 #[derive(Clone, Copy)]
@@ -267,6 +272,15 @@ struct GpuBackend {
     readback: GpuReadback,
 }
 
+fn embed_max_texture_dimension(size: OutputSize) -> Option<u32> {
+    let target = size
+        .width
+        .max(size.height)
+        .saturating_mul(2)
+        .clamp(1024, 4096);
+    Some(target.next_power_of_two())
+}
+
 impl GpuBackend {
     fn try_init(
         model: Live2dModel,
@@ -275,7 +289,13 @@ impl GpuBackend {
         let Some((device, queue)) = init_headless_wgpu() else {
             return Err(Some(Box::new(model)));
         };
-        let Ok(avatar) = GpuAvatar::new(model, &device, &queue, size.width, size.height) else {
+        let options = Live2dGpuOptions {
+            msaa_samples: 1,
+            max_texture_dimension: embed_max_texture_dimension(size),
+        };
+        let Ok(avatar) =
+            GpuAvatar::new_with_options(model, &device, &queue, size.width, size.height, options)
+        else {
             return Err(None);
         };
         let readback = GpuReadback::new(device, queue, size, "Live2D embed readback");
@@ -351,7 +371,18 @@ impl VrmSession {
         let backend = if use_cpu {
             VrmBackend::Cpu(Box::new(model))
         } else if let Some((device, queue)) = init_headless_wgpu() {
-            match GpuVrmAvatar::new(model, &device, &queue, size.width, size.height) {
+            let options = VrmGpuOptions {
+                msaa_samples: 1,
+                max_texture_dimension: embed_max_texture_dimension(size),
+            };
+            match GpuVrmAvatar::new_with_options(
+                model,
+                &device,
+                &queue,
+                size.width,
+                size.height,
+                options,
+            ) {
                 Ok(avatar) => VrmBackend::Gpu {
                     avatar: Box::new(avatar),
                     readback: GpuReadback::new(device, queue, size, "VRM embed readback"),

@@ -79,7 +79,10 @@ fn sample_texture(
     let Some(img) = model.images.get(tex.image_index) else {
         return fallback;
     };
-    if img.width == 0 || img.height == 0 {
+    let expected_len = (img.width as usize)
+        .saturating_mul(img.height as usize)
+        .saturating_mul(4);
+    if img.width == 0 || img.height == 0 || img.rgba.len() < expected_len {
         return fallback;
     }
     let uv = transform_uv(uv, tr);
@@ -259,21 +262,43 @@ fn rasterize_primitive(
     let z_write = if is_outline { true } else { mat.z_write };
 
     let mut projected = Vec::with_capacity(prim.positions.len());
-    for (p_arr, n_arr) in prim.positions.iter().zip(prim.normals.iter()) {
+    let has_outline_tex = is_outline && mat.outline_width_texture.is_some();
+    for (v_idx, (p_arr, n_arr)) in prim.positions.iter().zip(prim.normals.iter()).enumerate() {
         let mut p = Vec3::from_array(*p_arr);
         let n = Vec3::from_array(*n_arr).normalize_or(Vec3::Y);
         let clip = if is_outline {
+            let uv_v = prim.uvs.get(v_idx).copied().unwrap_or([0.0, 0.0]);
+            let width_scale = if has_outline_tex {
+                sample_texture(
+                    model,
+                    mat.outline_width_texture,
+                    Vec2::new(uv_v[0], uv_v[1]),
+                    [1.0, 1.0, 1.0, 1.0],
+                    lut,
+                )[1]
+            } else {
+                1.0
+            };
+            let width = mat.outline_width * width_scale;
             match mat.outline_width_mode {
                 OutlineWidthMode::World => {
-                    p += n * mat.outline_width;
+                    p += n * width;
                     cam.view_proj * Vec4::new(p.x, p.y, p.z, 1.0)
                 }
                 OutlineWidthMode::Screen => {
                     let c = cam.view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
                     let cn = cam.view_proj * Vec4::new(n.x, n.y, n.z, 0.0);
-                    let len = (cn.x * cn.x + cn.y * cn.y).sqrt().max(1e-5);
-                    let off = mat.outline_width * 1.5 * c.w;
-                    Vec4::new(c.x + cn.x / len * off, c.y + cn.y / len * off, c.z, c.w)
+                    let aspect = (wf / hf.max(1.0)).max(1e-4);
+                    let sx = cn.x * aspect;
+                    let sy = cn.y;
+                    let len = (sx * sx + sy * sy).sqrt().max(1e-5);
+                    let off = width * 1.5 * c.w;
+                    Vec4::new(
+                        c.x + (sx / len / aspect) * off,
+                        c.y + (sy / len) * off,
+                        c.z,
+                        c.w,
+                    )
                 }
                 OutlineWidthMode::None => cam.view_proj * Vec4::new(p.x, p.y, p.z, 1.0),
             }
@@ -460,7 +485,10 @@ fn rasterize_primitive(
                     // Matcap
                     if mat.matcap_texture.is_some() {
                         let vn = cam.view.transform_vector3(n).normalize_or(Vec3::Z);
-                        let mc_uv = Vec2::new(vn.x * 0.5 + 0.5, 0.5 - vn.y * 0.5);
+                        let mc_uv = Vec2::new(
+                            (vn.x * 0.5 + 0.5).clamp(0.001, 0.999),
+                            (0.5 - vn.y * 0.5).clamp(0.001, 0.999),
+                        );
                         let mc = sample_texture(model, mat.matcap_texture, mc_uv, [0.0; 4], lut);
                         for ch in 0..3 {
                             c[ch] += mc[ch] * mat.matcap_factor[ch];
@@ -587,5 +615,82 @@ mod tests {
             &mut depth_buf,
         );
         assert!(color_buf.iter().all(|px| px[3] == 0.0));
+    }
+
+    #[test]
+    fn outline_width_texture_modulates_outline_green_channel() {
+        // 2x1 texture: left pixel green=0 (masked out), right pixel green=255 (full outline).
+        let img = VrmImage {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 0, 255, 0, 255],
+        };
+        let mut model = VrmModel {
+            version: crate::loader::VrmVersion::Vrm1,
+            nodes: vec![],
+            scene_roots: vec![],
+            meshes: vec![],
+            skins: vec![],
+            materials: vec![],
+            textures: vec![crate::loader::VrmTexture {
+                image_index: 0,
+                wrap_s: WrapMode::ClampToEdge,
+                wrap_t: WrapMode::ClampToEdge,
+            }],
+            images: vec![img],
+            humanoid_bones: std::collections::BTreeMap::new(),
+            expressions: vec![],
+            spring_bones: Default::default(),
+        };
+        let mat = VrmMaterial {
+            outline_width_mode: OutlineWidthMode::World,
+            outline_width: 0.2,
+            outline_color: [1.0, 0.0, 0.0],
+            outline_width_texture: Some(TextureRef {
+                texture_index: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        model.materials.push(mat.clone());
+        let cam = crate::rig::CameraMatrices {
+            eye: Vec3::new(0.0, 0.0, 3.0),
+            view: crate::math::Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y),
+            proj: crate::math::Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0),
+            view_proj: crate::math::Mat4::perspective_rh(0.8, 1.0, 0.1, 100.0)
+                * crate::math::Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y),
+        };
+        let render_at_u = |u: f32| -> usize {
+            // Back-facing triangle (cw winding facing +Z) so outline pass keeps it and extrudes outward along X/Y.
+            let prim = crate::rig::DeformedPrimitive {
+                material: Some(0),
+                positions: vec![[-0.3, -0.3, 0.0], [0.0, 0.3, 0.0], [0.3, -0.3, 0.0]],
+                normals: vec![[-0.7, -0.7, 0.0], [0.0, 1.0, 0.0], [0.7, -0.7, 0.0]],
+                uvs: vec![[u, 0.5]; 3],
+                indices: vec![0, 1, 2],
+            };
+            let mut color_buf = vec![[0.0_f32; 4]; 64 * 64];
+            let mut depth_buf = vec![1.0_f32; 64 * 64];
+            rasterize_primitive(
+                &model,
+                &prim,
+                &mat,
+                &cam,
+                Vec3::Z,
+                true,
+                64,
+                64,
+                srgb_to_linear_lut(),
+                &mut color_buf,
+                &mut depth_buf,
+            );
+            color_buf.iter().filter(|px| px[3] > 0.0).count()
+        };
+        let masked_px = render_at_u(0.05);
+        let full_px = render_at_u(0.95);
+        assert!(
+            full_px > masked_px,
+            "expected green=255 outline ({full_px}) > green=0 masked outline ({masked_px})"
+        );
     }
 }
