@@ -52,13 +52,21 @@ struct ChainState {
     center: Option<usize>,
 }
 
+enum WorldCollider {
+    Sphere { center: Vec3, radius: f32 },
+    Capsule { a: Vec3, b: Vec3, radius: f32 },
+}
+
 /// Verlet SpringBone physics solver supporting VRM 0.x and VRM 1.0 chains and colliders.
 pub struct SpringBoneSolver {
     chains: Vec<ChainState>,
+    world_colliders: Vec<WorldCollider>,
+    fk_stack: Vec<(usize, Mat4)>,
 }
 
 impl SpringBoneSolver {
     pub fn new(model: &VrmModel, rest_world_matrices: &[Mat4]) -> Self {
+        let root_rot = model.root_transform().extract_rotation();
         let mut chains = Vec::with_capacity(model.spring_bones.chains.len());
         for chain in &model.spring_bones.chains {
             let center_inv = chain
@@ -101,7 +109,7 @@ impl SpringBoneSolver {
                     hit_radius: j.hit_radius,
                     stiffness: j.stiffness,
                     gravity_power: j.gravity_power,
-                    gravity_dir: j.gravity_dir,
+                    gravity_dir: (root_rot * j.gravity_dir).normalize_or(j.gravity_dir),
                     drag_force: j.drag_force,
                     bone_length,
                     rest_local_dir,
@@ -118,7 +126,11 @@ impl SpringBoneSolver {
                 });
             }
         }
-        Self { chains }
+        Self {
+            chains,
+            world_colliders: Vec::with_capacity(model.spring_bones.colliders.len()),
+            fk_stack: Vec::with_capacity(model.nodes.len()),
+        }
     }
 
     pub fn reset(&mut self, model: &VrmModel, world_matrices: &[Mat4]) {
@@ -141,17 +153,10 @@ impl SpringBoneSolver {
         let steps = ((dt / max_substep).ceil() as usize).clamp(1, 4);
         let sub_dt = dt / (steps as f32);
 
-        enum WorldCollider {
-            Sphere { center: Vec3, radius: f32 },
-            Capsule { a: Vec3, b: Vec3, radius: f32 },
-        }
-
         for _ in 0..steps {
-            let world_colliders: Vec<WorldCollider> = model
-                .spring_bones
-                .colliders
-                .iter()
-                .map(|c| {
+            self.world_colliders.clear();
+            self.world_colliders
+                .extend(model.spring_bones.colliders.iter().map(|c| {
                     let mat = world_matrices
                         .get(c.node)
                         .copied()
@@ -171,8 +176,7 @@ impl SpringBoneSolver {
                             radius,
                         },
                     }
-                })
-                .collect();
+                }));
 
             for chain in &mut self.chains {
                 let (center_mat, center_inv) = chain
@@ -209,7 +213,7 @@ impl SpringBoneSolver {
                             continue;
                         };
                         for &c_idx in &cg.colliders {
-                            let Some(col) = world_colliders.get(c_idx) else {
+                            let Some(col) = self.world_colliders.get(c_idx) else {
                                 continue;
                             };
                             match *col {
@@ -265,6 +269,14 @@ impl SpringBoneSolver {
                         );
                 }
             }
+            compute_world_matrices_with_stack(
+                model,
+                local_translations,
+                local_rotations,
+                local_scales,
+                world_matrices,
+                &mut self.fk_stack,
+            );
         }
     }
 }
@@ -277,6 +289,8 @@ pub struct RigState {
     local_rotations: Vec<Quat>,
     local_scales: Vec<Vec3>,
     world_matrices: Vec<Mat4>,
+    fk_stack: Vec<(usize, Mat4)>,
+    skin_mats: Vec<Mat4>,
     morph_weights: Vec<Vec<f32>>,
     spring_solver: SpringBoneSolver,
     pub deformed_primitives: Vec<DeformedPrimitive>,
@@ -293,12 +307,14 @@ impl RigState {
         let local_rotations: Vec<Quat> = model.nodes.iter().map(|n| n.rest_rotation).collect();
         let local_scales: Vec<Vec3> = model.nodes.iter().map(|n| n.rest_scale).collect();
         let mut rest_world_matrices = vec![Mat4::IDENTITY; num_nodes];
-        compute_world_matrices(
+        let mut fk_stack = Vec::with_capacity(num_nodes);
+        compute_world_matrices_with_stack(
             model,
             &local_translations,
             &local_rotations,
             &local_scales,
             &mut rest_world_matrices,
+            &mut fk_stack,
         );
         let rest_world_rotations: Vec<Quat> = rest_world_matrices
             .iter()
@@ -319,6 +335,12 @@ impl RigState {
             })
             .collect();
 
+        let max_skin_joints = model
+            .skins
+            .iter()
+            .map(|s| s.joints.len())
+            .max()
+            .unwrap_or(0);
         let spring_solver = SpringBoneSolver::new(model, &rest_world_matrices);
 
         let mut deformed_primitives = Vec::new();
@@ -344,6 +366,8 @@ impl RigState {
             local_rotations,
             local_scales,
             world_matrices: vec![Mat4::IDENTITY; num_nodes],
+            fk_stack,
+            skin_mats: Vec::with_capacity(max_skin_joints),
             morph_weights,
             spring_solver,
             deformed_primitives,
@@ -357,12 +381,13 @@ impl RigState {
 
     pub fn reset_physics(&mut self, model: &VrmModel) {
         self.reset_pose_to_rest(model);
-        compute_world_matrices(
+        compute_world_matrices_with_stack(
             model,
             &self.local_translations,
             &self.local_rotations,
             &self.local_scales,
             &mut self.world_matrices,
+            &mut self.fk_stack,
         );
         self.spring_solver.reset(model, &self.world_matrices);
     }
@@ -396,12 +421,13 @@ impl RigState {
             }
         }
 
-        compute_world_matrices(
+        compute_world_matrices_with_stack(
             model,
             &self.local_translations,
             &self.local_rotations,
             &self.local_scales,
             &mut self.world_matrices,
+            &mut self.fk_stack,
         );
 
         if self.physics_enabled && dt > 0.0 {
@@ -506,7 +532,6 @@ impl RigState {
         let mut prim_cursor = 0usize;
         let mut min_pt = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
         let mut max_pt = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        let mut skin_mats: Vec<Mat4> = Vec::new();
 
         for (node_idx, node) in model.nodes.iter().enumerate() {
             let Some(mesh_idx) = node.mesh else {
@@ -515,11 +540,11 @@ impl RigState {
             let mesh = &model.meshes[mesh_idx];
             let weights = &self.morph_weights[mesh_idx];
 
-            skin_mats.clear();
+            self.skin_mats.clear();
             if let Some(skin_idx) = node.skin
                 && let Some(skin) = model.skins.get(skin_idx)
             {
-                skin_mats.extend(
+                self.skin_mats.extend(
                     skin.joints
                         .iter()
                         .zip(skin.inverse_bind_matrices.iter())
@@ -553,8 +578,12 @@ impl RigState {
                     }
                 }
 
-                if prim.has_skinning && !skin_mats.is_empty() {
-                    let num_joints = skin_mats.len();
+                if prim.has_skinning
+                    && !self.skin_mats.is_empty()
+                    && prim.joints.len() == dst.positions.len()
+                    && prim.weights.len() == dst.positions.len()
+                {
+                    let num_joints = self.skin_mats.len();
                     for v_idx in 0..dst.positions.len() {
                         let p = Vec3::from_array(dst.positions[v_idx]);
                         let n = Vec3::from_array(dst.normals[v_idx]);
@@ -570,7 +599,7 @@ impl RigState {
                             }
                             let ji = usize::from(j[k]);
                             if ji < num_joints {
-                                let m = skin_mats[ji];
+                                let m = self.skin_mats[ji];
                                 out_p += m.transform_point3(p) * wk;
                                 out_n += m.transform_vector3(n) * wk;
                             }
@@ -613,6 +642,18 @@ impl RigState {
         model
             .bone_node(bone)
             .map(|n| self.world_matrices[n].translation())
+    }
+
+    pub fn node_world_position(&self, node: usize) -> Option<Vec3> {
+        self.world_matrices.get(node).map(|m| m.translation())
+    }
+
+    pub fn mesh_morph_weight(&self, mesh_idx: usize, target_idx: usize) -> f32 {
+        self.morph_weights
+            .get(mesh_idx)
+            .and_then(|w| w.get(target_idx))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Computes a perspective camera framing the posed character cleanly (`Full`, `Waist`, or `Bust`).
@@ -696,15 +737,16 @@ impl RigState {
     }
 }
 
-fn compute_world_matrices(
+fn compute_world_matrices_with_stack(
     model: &VrmModel,
     local_translations: &[Vec3],
     local_rotations: &[Quat],
     local_scales: &[Vec3],
     world_matrices: &mut [Mat4],
+    stack: &mut Vec<(usize, Mat4)>,
 ) {
     let root_mat = model.root_transform();
-    let mut stack: Vec<(usize, Mat4)> = Vec::with_capacity(model.nodes.len());
+    stack.clear();
     for &root in &model.scene_roots {
         stack.push((root, root_mat));
     }
@@ -852,6 +894,60 @@ mod tests {
         assert!(
             rl.y < ru.y - 0.15,
             "right arm did not drop: {ru:?} -> {rl:?}"
+        );
+    }
+
+    #[test]
+    fn vrm0_spring_gravity_aligns_with_root_transform_and_updates_descendants() {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]] {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // Node 0: root mesh/hips
+        // Node 1: spring joint along -Y (children: [2])
+        // Node 2: non-spring accessory child hanging down another 0.2m
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}],
+                "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+                "nodes": [
+                    {{"name": "hips", "translation": [0, 1.0, 0], "children": [1], "mesh": 0}},
+                    {{"name": "hair", "translation": [0, 0.3, 0], "children": [2]}},
+                    {{"name": "ribbon_tip", "translation": [0, -0.2, 0]}}
+                ],
+                "scenes": [{{"nodes": [0]}}],
+                "extensions": {{"VRM": {{
+                    "specVersion": "0.0",
+                    "humanoid": {{"humanBones": [{{"bone": "hips", "node": 0}}]}},
+                    "secondaryAnimation": {{"boneGroups": [{{
+                        "bones": [1],
+                        "stiffiness": 0.1,
+                        "gravityPower": 2.0,
+                        "gravityDir": {{"x": 0.0, "y": 0.0, "z": 1.0}},
+                        "dragForce": 0.1,
+                        "hitRadius": 0.02
+                    }}]}}
+                }}}}
+            }}"#,
+            bin.len()
+        );
+        let glb = pack_test_glb(&json, &bin);
+        let model = VrmModel::from_glb_bytes(&glb).unwrap();
+        let mut rig = RigState::new(&model);
+        let tip_before = rig.node_world_position(2).unwrap();
+        for _ in 0..10 {
+            rig.update(&model, 1.0 / 60.0, &[], &[]);
+        }
+        let tip_after = rig.node_world_position(2).unwrap();
+        // VRM0 rotates authored +Z gravity into world -Z (180 deg Y root transform).
+        assert!(
+            tip_after.z < tip_before.z - 0.005,
+            "expected VRM0 spring descendant to swing toward -Z: before={tip_before:?} after={tip_after:?}"
         );
     }
 }

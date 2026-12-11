@@ -55,6 +55,7 @@ pub fn run_headless_benchmark(
             opts.height,
             VrmGpuOptions {
                 msaa_samples: opts.msaa_samples,
+                ..VrmGpuOptions::default()
             },
         )?;
         for i in 0..WARMUP_FRAMES {
@@ -356,6 +357,7 @@ fn run_vrm_dump_sequence(
         opts.height,
         VrmGpuOptions {
             msaa_samples: opts.msaa_samples,
+            ..VrmGpuOptions::default()
         },
     )?;
     let dt = 1.0 / 60.0;
@@ -498,6 +500,7 @@ fn load_headless_scene(
         opts.height,
         GpuOptions {
             msaa_samples: opts.msaa_samples,
+            ..GpuOptions::default()
         },
     )?;
     Ok((avatar, player))

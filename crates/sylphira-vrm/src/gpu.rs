@@ -1,5 +1,6 @@
 //! Transparent `wgpu` 3D MToon renderer for VRM 0.x and VRM 1.0 avatars.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
@@ -20,21 +21,38 @@ const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 pub struct GpuOptions {
     /// MSAA sample count (`1` or `4`).
     pub msaa_samples: u32,
+    /// Optional cap for uploaded GPU texture dimensions (`64..=8192`).
+    pub max_texture_dimension: Option<u32>,
 }
 
 impl Default for GpuOptions {
     fn default() -> Self {
-        Self { msaa_samples: 1 }
+        Self {
+            msaa_samples: 1,
+            max_texture_dimension: None,
+        }
     }
 }
 
 impl GpuOptions {
+    /// Sets the optional GPU texture dimension cap (`64..=8192`).
+    pub fn with_max_texture_dimension(mut self, max_texture_dimension: Option<u32>) -> Self {
+        self.max_texture_dimension = max_texture_dimension;
+        self
+    }
+
     fn validate(self) -> Result<()> {
-        if matches!(self.msaa_samples, 1 | 4) {
-            Ok(())
-        } else {
-            Err(Error::Invalid("GPU MSAA sample count must be 1 or 4"))
+        if !matches!(self.msaa_samples, 1 | 4) {
+            return Err(Error::Invalid("GPU MSAA sample count must be 1 or 4"));
         }
+        if let Some(dim) = self.max_texture_dimension
+            && !(64..=8192).contains(&dim)
+        {
+            return Err(Error::Invalid(
+                "GPU max texture dimension must be in 64..=8192",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -66,6 +84,9 @@ struct MaterialUniform {
     outline_color_and_width: [f32; 4],
     base_uv_xform: [f32; 4],
     shade_uv_xform: [f32; 4],
+    emissive_uv_xform: [f32; 4],
+    outline_uv_xform: [f32; 4],
+    uv_rotations: [f32; 4],
     params: [f32; 4],
     flags: [u32; 4],
 }
@@ -204,6 +225,7 @@ pub struct GpuVrmAvatar {
     draws: Vec<DrawCall>,
     opaque_order: Vec<usize>,
     blend_order: Vec<usize>,
+    max_texture_dimension: Option<u32>,
 }
 
 impl GpuVrmAvatar {
@@ -238,7 +260,7 @@ impl GpuVrmAvatar {
     }
 
     pub fn new_with_options(
-        model: VrmModel,
+        mut model: VrmModel,
         device: &Device,
         queue: &Queue,
         width: u32,
@@ -265,14 +287,14 @@ impl GpuVrmAvatar {
         let material_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("VRM material layout"),
             entries: &[
-                tex_entry(0),
-                samp_entry(1),
-                tex_entry(2),
-                samp_entry(3),
-                tex_entry(4),
-                samp_entry(5),
-                tex_entry(6),
-                samp_entry(7),
+                tex_entry(0, ShaderStages::FRAGMENT),
+                samp_entry(1, ShaderStages::FRAGMENT),
+                tex_entry(2, ShaderStages::FRAGMENT),
+                samp_entry(3, ShaderStages::FRAGMENT),
+                tex_entry(4, ShaderStages::FRAGMENT),
+                samp_entry(5, ShaderStages::FRAGMENT),
+                tex_entry(6, ShaderStages::FRAGMENT),
+                samp_entry(7, ShaderStages::FRAGMENT),
                 BindGroupLayoutEntry {
                     binding: 8,
                     visibility: ShaderStages::VERTEX_FRAGMENT,
@@ -283,6 +305,8 @@ impl GpuVrmAvatar {
                     },
                     count: None,
                 },
+                tex_entry(9, ShaderStages::VERTEX),
+                samp_entry(10, ShaderStages::VERTEX),
             ],
         });
 
@@ -304,23 +328,46 @@ impl GpuVrmAvatar {
         let white_view = upload_solid_texture(device, queue, [255, 255, 255, 255], "VRM white");
         let black_view = upload_solid_texture(device, queue, [0, 0, 0, 255], "VRM black");
 
-        let sampler_repeat = create_sampler(device, WrapMode::Repeat, WrapMode::Repeat);
-        let sampler_clamp = create_sampler(device, WrapMode::ClampToEdge, WrapMode::ClampToEdge);
-        let sampler_mirror =
-            create_sampler(device, WrapMode::MirroredRepeat, WrapMode::MirroredRepeat);
-        let pick_sampler = |ws: WrapMode, wt: WrapMode| -> &Sampler {
-            match (ws, wt) {
-                (WrapMode::ClampToEdge, _) | (_, WrapMode::ClampToEdge) => &sampler_clamp,
-                (WrapMode::MirroredRepeat, _) | (_, WrapMode::MirroredRepeat) => &sampler_mirror,
-                _ => &sampler_repeat,
-            }
+        let samplers = [
+            create_sampler(device, WrapMode::Repeat, WrapMode::Repeat),
+            create_sampler(device, WrapMode::Repeat, WrapMode::ClampToEdge),
+            create_sampler(device, WrapMode::Repeat, WrapMode::MirroredRepeat),
+            create_sampler(device, WrapMode::ClampToEdge, WrapMode::Repeat),
+            create_sampler(device, WrapMode::ClampToEdge, WrapMode::ClampToEdge),
+            create_sampler(device, WrapMode::ClampToEdge, WrapMode::MirroredRepeat),
+            create_sampler(device, WrapMode::MirroredRepeat, WrapMode::Repeat),
+            create_sampler(device, WrapMode::MirroredRepeat, WrapMode::ClampToEdge),
+            create_sampler(device, WrapMode::MirroredRepeat, WrapMode::MirroredRepeat),
+        ];
+        let wrap_idx = |w: WrapMode| match w {
+            WrapMode::Repeat => 0,
+            WrapMode::ClampToEdge => 1,
+            WrapMode::MirroredRepeat => 2,
         };
+        let pick_sampler =
+            |ws: WrapMode, wt: WrapMode| -> &Sampler { &samplers[wrap_idx(ws) * 3 + wrap_idx(wt)] };
 
-        let uploaded_images: Vec<TextureView> = model
+        let referenced = model.referenced_image_indices();
+        let uploaded_images: Vec<Option<TextureView>> = model
             .images
             .iter()
             .enumerate()
-            .map(|(i, img)| upload_srgb_texture_with_mips(device, queue, img, i))
+            .map(|(i, img)| {
+                if !referenced.get(i).copied().unwrap_or(false) || img.rgba.is_empty() {
+                    return None;
+                }
+                let view = upload_srgb_texture_with_mips(
+                    device,
+                    queue,
+                    img,
+                    i,
+                    options.max_texture_dimension,
+                );
+                // Flush staging memory per texture so peak commit does not scale with atlas count.
+                let sub = queue.submit([]);
+                let _ = device.poll(PollType::wait_for(sub));
+                Some(view)
+            })
             .collect();
 
         let create_mat_bind = |mat: &VrmMaterial| -> MaterialBindGroups {
@@ -328,7 +375,7 @@ impl GpuVrmAvatar {
                 &model,
                 &uploaded_images,
                 pick_sampler,
-                &sampler_repeat,
+                &samplers[0],
                 mat.base_color_texture,
                 &white_view,
             );
@@ -336,7 +383,7 @@ impl GpuVrmAvatar {
                 &model,
                 &uploaded_images,
                 pick_sampler,
-                &sampler_repeat,
+                &samplers[0],
                 mat.shade_texture.or(mat.base_color_texture),
                 &white_view,
             );
@@ -344,7 +391,7 @@ impl GpuVrmAvatar {
                 &model,
                 &uploaded_images,
                 pick_sampler,
-                &sampler_repeat,
+                &samplers[0],
                 mat.matcap_texture,
                 &black_view,
             );
@@ -352,9 +399,17 @@ impl GpuVrmAvatar {
                 &model,
                 &uploaded_images,
                 pick_sampler,
-                &sampler_repeat,
+                &samplers[0],
                 mat.emissive_texture,
                 &black_view,
+            );
+            let (outline_view, outline_samp) = resolve_mat_tex(
+                &model,
+                &uploaded_images,
+                pick_sampler,
+                &samplers[0],
+                mat.outline_width_texture,
+                &white_view,
             );
 
             let mut uniform = build_material_uniform(mat, false);
@@ -376,6 +431,8 @@ impl GpuVrmAvatar {
                 matcap_samp,
                 emissive_view,
                 emissive_samp,
+                outline_view,
+                outline_samp,
                 &main_buf,
             );
 
@@ -402,6 +459,8 @@ impl GpuVrmAvatar {
                     matcap_samp,
                     emissive_view,
                     emissive_samp,
+                    outline_view,
+                    outline_samp,
                     &out_buf,
                 ))
             } else {
@@ -414,6 +473,7 @@ impl GpuVrmAvatar {
         let materials: Vec<MaterialBindGroups> =
             model.materials.iter().map(create_mat_bind).collect();
         let default_material = create_mat_bind(&VrmMaterial::default());
+        model.release_cpu_images();
 
         let shader = device.create_shader_module(include_wgsl!("vrm_mtoon.wgsl"));
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -495,6 +555,7 @@ impl GpuVrmAvatar {
             draws: Vec::new(),
             opaque_order: Vec::new(),
             blend_order: Vec::new(),
+            max_texture_dimension: options.max_texture_dimension,
         })
     }
 
@@ -505,6 +566,7 @@ impl GpuVrmAvatar {
     pub fn options(&self) -> GpuOptions {
         GpuOptions {
             msaa_samples: self.target.msaa_samples,
+            max_texture_dimension: self.max_texture_dimension,
         }
     }
 
@@ -526,13 +588,14 @@ impl GpuVrmAvatar {
     pub fn render(&mut self, rig: &RigState, framing: VrmFraming) -> Result<SubmissionIndex> {
         let width = self.target.size.width;
         let height = self.target.size.height;
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
         let cam = rig.compute_camera(&self.model, framing, width, height);
         let light_dir = Vec3::new(0.32, 0.55, 0.77).normalize_or(Vec3::Z);
         let cam_uniform = CameraUniform {
             view_proj: cam.view_proj.to_cols_array(),
             view: cam.view.to_cols_array(),
             camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
-            light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+            light_dir: [light_dir.x, light_dir.y, light_dir.z, aspect],
         };
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytes_of(&cam_uniform));
@@ -716,7 +779,7 @@ impl GpuVrmAvatar {
 
 fn resolve_mat_tex<'a>(
     model: &VrmModel,
-    uploaded_images: &'a [TextureView],
+    uploaded_images: &'a [Option<TextureView>],
     pick_sampler: impl Fn(WrapMode, WrapMode) -> &'a Sampler,
     default_sampler: &'a Sampler,
     tex_ref: Option<crate::loader::TextureRef>,
@@ -724,17 +787,17 @@ fn resolve_mat_tex<'a>(
 ) -> (&'a TextureView, &'a Sampler) {
     if let Some(tr) = tex_ref
         && let Some(t) = model.textures.get(tr.texture_index)
-        && let Some(view) = uploaded_images.get(t.image_index)
+        && let Some(Some(view)) = uploaded_images.get(t.image_index)
     {
         return (view, pick_sampler(t.wrap_s, t.wrap_t));
     }
     (fallback, default_sampler)
 }
 
-fn tex_entry(binding: u32) -> BindGroupLayoutEntry {
+fn tex_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
-        visibility: ShaderStages::FRAGMENT,
+        visibility,
         ty: BindingType::Texture {
             sample_type: TextureSampleType::Float { filterable: true },
             view_dimension: TextureViewDimension::D2,
@@ -744,10 +807,10 @@ fn tex_entry(binding: u32) -> BindGroupLayoutEntry {
     }
 }
 
-fn samp_entry(binding: u32) -> BindGroupLayoutEntry {
+fn samp_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
-        visibility: ShaderStages::FRAGMENT,
+        visibility,
         ty: BindingType::Sampler(SamplerBindingType::Filtering),
         count: None,
     }
@@ -757,6 +820,14 @@ fn build_material_uniform(mat: &VrmMaterial, is_outline: bool) -> MaterialUnifor
     let base_tr = mat.base_color_texture.unwrap_or_default();
     let shade_tr = mat
         .shade_texture
+        .or(mat.base_color_texture)
+        .unwrap_or_default();
+    let emissive_tr = mat
+        .emissive_texture
+        .or(mat.base_color_texture)
+        .unwrap_or_default();
+    let outline_tr = mat
+        .outline_width_texture
         .or(mat.base_color_texture)
         .unwrap_or_default();
     let alpha_mode = match mat.alpha_mode {
@@ -818,12 +889,25 @@ fn build_material_uniform(mat: &VrmMaterial, is_outline: bool) -> MaterialUnifor
             shade_tr.uv_scale[0],
             shade_tr.uv_scale[1],
         ],
-        params: [
-            mat.shade_toony,
-            mat.alpha_cutoff,
-            out_mix,
-            base_tr.uv_rotation,
+        emissive_uv_xform: [
+            emissive_tr.uv_offset[0],
+            emissive_tr.uv_offset[1],
+            emissive_tr.uv_scale[0],
+            emissive_tr.uv_scale[1],
         ],
+        outline_uv_xform: [
+            outline_tr.uv_offset[0],
+            outline_tr.uv_offset[1],
+            outline_tr.uv_scale[0],
+            outline_tr.uv_scale[1],
+        ],
+        uv_rotations: [
+            base_tr.uv_rotation,
+            shade_tr.uv_rotation,
+            emissive_tr.uv_rotation,
+            outline_tr.uv_rotation,
+        ],
+        params: [mat.shade_toony, mat.alpha_cutoff, out_mix, 0.0],
         flags: [
             alpha_mode,
             u32::from(mat.unlit),
@@ -845,6 +929,8 @@ fn create_mat_bg(
     matcap_samp: &Sampler,
     emissive_view: &TextureView,
     emissive_samp: &Sampler,
+    outline_view: &TextureView,
+    outline_samp: &Sampler,
     uniform_buf: &Buffer,
 ) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
@@ -886,6 +972,14 @@ fn create_mat_bg(
             BindGroupEntry {
                 binding: 8,
                 resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 9,
+                resource: BindingResource::TextureView(outline_view),
+            },
+            BindGroupEntry {
+                binding: 10,
+                resource: BindingResource::Sampler(outline_samp),
             },
         ],
     })
@@ -950,13 +1044,28 @@ fn upload_srgb_texture_with_mips(
     queue: &Queue,
     img: &VrmImage,
     index: usize,
+    max_dimension: Option<u32>,
 ) -> TextureView {
-    let mip_levels = (img.width.max(img.height).ilog2() + 1).max(1);
+    let mut cur_w = img.width;
+    let mut cur_h = img.height;
+    let mut cur_data: Cow<'_, [u8]> = Cow::Borrowed(img.rgba.as_slice());
+
+    if let Some(cap) = max_dimension {
+        while cur_w.max(cur_h) > cap && (cur_w > 1 || cur_h > 1) {
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            cur_data = Cow::Owned(downsample_rgba(&cur_data, cur_w, cur_h, next_w, next_h));
+            cur_w = next_w;
+            cur_h = next_h;
+        }
+    }
+
+    let mip_levels = (cur_w.max(cur_h).ilog2() + 1).max(1);
     let tex = device.create_texture(&TextureDescriptor {
         label: Some(&format!("VRM image {index}")),
         size: Extent3d {
-            width: img.width,
-            height: img.height,
+            width: cur_w,
+            height: cur_h,
             depth_or_array_layers: 1,
         },
         mip_level_count: mip_levels,
@@ -966,10 +1075,6 @@ fn upload_srgb_texture_with_mips(
         usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         view_formats: &[],
     });
-
-    let mut cur_w = img.width;
-    let mut cur_h = img.height;
-    let mut cur_data = img.rgba.clone();
 
     for level in 0..mip_levels {
         queue.write_texture(
@@ -994,7 +1099,7 @@ fn upload_srgb_texture_with_mips(
         if level + 1 < mip_levels {
             let next_w = (cur_w / 2).max(1);
             let next_h = (cur_h / 2).max(1);
-            cur_data = downsample_rgba(&cur_data, cur_w, cur_h, next_w, next_h);
+            cur_data = Cow::Owned(downsample_rgba(&cur_data, cur_w, cur_h, next_w, next_h));
             cur_w = next_w;
             cur_h = next_h;
         }
@@ -1107,6 +1212,31 @@ fn make_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use super::GpuOptions;
+
+    #[test]
+    fn validates_gpu_options_max_texture_dimension() {
+        assert!(GpuOptions::default().validate().is_ok());
+        assert!(
+            GpuOptions::default()
+                .with_max_texture_dimension(Some(2048))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            GpuOptions::default()
+                .with_max_texture_dimension(Some(32))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            GpuOptions::default()
+                .with_max_texture_dimension(Some(16384))
+                .validate()
+                .is_err()
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_backend_is_compiled_on_macos() {
