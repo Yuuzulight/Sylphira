@@ -86,7 +86,7 @@ folder with one or two pictures can come out larger than before, because of
 the extra frame. A fully opaque picture set costs 6 MiB more and gets slower
 swaps for nothing.
 
-## Not measured yet
+## Phase 0 limits
 
 - CPU and GPU use in a real host. The engine itself does no presenting; the
   host's blit is the next cost to measure, in Mana.
@@ -107,6 +107,30 @@ frame on CPU, 14 ms with GPU-backed Skia, for her heaviest model) and its
 render timer runs every 15–46 ms while visible. Sylphira's picture path
 replaces that loop with redraw-on-change; the Live2D path will have to earn its
 frames the same way.
+
+## Mana native Windows sprite fallback
+
+On 2026-12-13, the benchmark from [Mana PR #1627](https://github.com/Yuuzulight/Mana/pull/1627)
+ran on Windows 11 build 26300 with a Ryzen 7 5800X. The launcher was built at
+`a794854c` with the pinned Sylphira FFI library at `aa15a3d`. Both renderers used
+the same pair of distinct 468 × 576 idle and open-mouth PNGs. Each renderer ran
+in four fresh launcher processes, counterbalanced within two batches, with 12
+seconds idle and 12 seconds of paced speech input. The harness uses the
+launcher's layered overlay and audio-derived mouth input in isolation.
+
+| Renderer | Phase | CPU (% of one core) | Working set (MiB) | Private memory (MiB) | Presented frames |
+|---|---|---:|---:|---:|---:|
+| PNG fallback | Idle | 3.64 | 54.35 | 15.01 | 0 |
+| Sylphira | Idle | 4.35 | 56.28 | 17.01 | 0 |
+| PNG fallback | Talking | 4.36 | 58.81 | 18.80 | 12 |
+| Sylphira | Talking | 5.20 | 58.55 | 18.43 | 48 |
+
+Each value is the median over four runs, using the median of 25 memory
+samples within each phase. Both paths presented zero frames during the idle
+phase after the initial frame. Sylphira presented four times as many frames
+in the speech phase as it followed the changing mouth level. CPU samples
+overlapped between renderers in both phases. The figures describe the
+overlay benchmark on one machine with one sprite pair.
 
 ## Direct Live2D CPU preview
 
