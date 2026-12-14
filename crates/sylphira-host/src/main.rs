@@ -1,5 +1,6 @@
 mod benchmark;
 mod cli;
+mod icon;
 mod udp;
 
 use std::sync::Arc;
@@ -836,7 +837,7 @@ impl ApplicationHandler for HostApp {
             if self.opts.always_on_top {
                 attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
             }
-            let window = events.create_window(attrs)?;
+            let window = events.create_window(icon::apply(attrs))?;
             let loaded = self.loaded.take().ok_or("host model already loaded")?;
             let udp = self.udp.take().ok_or("host UDP sockets already moved")?;
             pollster::block_on(WindowState::open(Arc::new(window), loaded, udp, &self.opts))

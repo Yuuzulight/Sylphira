@@ -17,3 +17,11 @@ sylphira-live2d = { path = "../sylphira-live2d", features = ["gpu"] }
 sylphira-vrm = { path = "../sylphira-vrm", features = ["gpu"] }
 wgpu = { version = "26.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.2", default-features = false, features = ["NSData"] }
+
+[build-dependencies]
+embed-resource = "3.0"
