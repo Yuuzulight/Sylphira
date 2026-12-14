@@ -1,4 +1,9 @@
-# Sylphira
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/sylphira-logo-racing-dark.png">
+    <img src="docs/brand/sylphira-logo-racing.png" alt="Sylphira" width="520">
+  </picture>
+</h1>
 
 **Any avatar. Any form. One engine.**
 
