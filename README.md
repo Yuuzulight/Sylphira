@@ -7,6 +7,8 @@
 
 **Any avatar. Any form. One engine.**
 
+[Download the Windows x64 host](https://github.com/Yuuzulight/Sylphira/releases/download/v1.0.1/sylphira-host-v1.0.1-windows-x64.zip) · [Release notes](https://github.com/Yuuzulight/Sylphira/releases/tag/v1.0.1)
+
 Sylphira is an avatar engine: one small library that can show a character in
 whatever form it comes in, from a single PNG through Live2D and VRM 0.x / 1.0,
 and react to what the character is doing and saying.
@@ -14,7 +16,7 @@ and react to what the character is doing and saying.
 I'm building it for Mana, my desktop companion, but it doesn't depend on her.
 Any app that wants an avatar should be able to use it.
 
-> **Status (`v1.0.0` released):** Static PNGs, PNGTuber folders, animated
+> **Status (`v1.0.1` released):** Static PNGs, PNGTuber folders, animated
 > sprites (GIF/APNG/WebP), direct Live2D (Cubism 3–5.3+), and pure-Rust VRM
 > 0.x / 1.0 playback are production-ready across Windows (DirectX 12 / Vulkan),
 > Linux (Vulkan), and macOS / Apple Silicon (Metal), alongside the standalone

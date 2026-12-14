@@ -42,6 +42,12 @@
   `--msaa <1|4>` in `sylphira-host`, and edge-case clamping/divide-by-zero
   hardening across all 18 blend modes in `raster.rs` and `live2d.wgsl`.
 
+## [1.0.1] - 2026-12-14
+
+- Use the Sylphira mascot for the desktop host icon on Windows, Linux X11, and
+  the macOS Dock. The Windows executable also embeds a multi-size icon for Explorer.
+- Publish a Windows x64 ZIP of the standalone host on GitHub Releases.
+
 ## [1.0.0] - 2026-12-08
 
 ### Core Engine (`sylphira`, `sylphira-ffi`)

@@ -1535,7 +1535,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "sylphira"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "gif",
  "image-webp",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-embed"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "png",
  "pollster",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-ffi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "png",
  "sylphira",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "embed-resource",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-live2d"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "libloading 0.9.1",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "sylphira-vrm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "image-webp",
