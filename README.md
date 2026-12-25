@@ -195,14 +195,7 @@ a local child process (and uses a separately installed Cubism Core only for Live
 
 ## Licence
 
-Licensed under either of
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in Sylphira by you, as defined in the Apache-2.0
-license, shall be dual licensed as above, without any additional terms or
-conditions.
+Sylphira is available under the [Mashiron License, Version 1.0](LICENSE)
+(`Mashiron-1.0`). Commercial use is permitted subject to the licence terms.
+Keep the licence and [NOTICE](NOTICE) with copies and mark any changes.
+Third-party AI training requires prior express written permission from Mashiron Labs.
