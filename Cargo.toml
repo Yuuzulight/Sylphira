@@ -13,7 +13,7 @@ resolver = "3"
 edition = "2024"
 # 1.88: let-chains (`if let ... &&`) and slice::as_chunks.
 rust-version = "1.88"
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
 # Not on crates.io until I decide to publish.
 publish = false
 

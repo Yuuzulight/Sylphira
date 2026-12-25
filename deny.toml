@@ -11,3 +11,57 @@ allow = [
     "Zlib",
     "CC0-1.0",
 ]
+
+[[licenses.clarify]]
+name = "sylphira"
+expression = "LicenseRef-Mashiron-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xcd01a731 }]
+
+[[licenses.exceptions]]
+name = "sylphira"
+allow = ["LicenseRef-Mashiron-1.0"]
+
+[[licenses.clarify]]
+name = "sylphira-embed"
+expression = "LicenseRef-Mashiron-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xcd01a731 }]
+
+[[licenses.exceptions]]
+name = "sylphira-embed"
+allow = ["LicenseRef-Mashiron-1.0"]
+
+[[licenses.clarify]]
+name = "sylphira-ffi"
+expression = "LicenseRef-Mashiron-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xcd01a731 }]
+
+[[licenses.exceptions]]
+name = "sylphira-ffi"
+allow = ["LicenseRef-Mashiron-1.0"]
+
+[[licenses.clarify]]
+name = "sylphira-host"
+expression = "LicenseRef-Mashiron-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xcd01a731 }]
+
+[[licenses.exceptions]]
+name = "sylphira-host"
+allow = ["LicenseRef-Mashiron-1.0"]
+
+[[licenses.clarify]]
+name = "sylphira-live2d"
+expression = "LicenseRef-Mashiron-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xcd01a731 }]
+
+[[licenses.exceptions]]
+name = "sylphira-live2d"
+allow = ["LicenseRef-Mashiron-1.0"]
+
+[[licenses.clarify]]
+name = "sylphira-vrm"
+expression = "LicenseRef-Mashiron-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0xcd01a731 }]
+
+[[licenses.exceptions]]
+name = "sylphira-vrm"
+allow = ["LicenseRef-Mashiron-1.0"]
