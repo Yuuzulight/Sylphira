@@ -31,6 +31,7 @@ STDLIB_MODS=(
   "$STDLIB/path.runelle"
   "$STDLIB/io.runelle"
   "$STDLIB/audio_dsp.runelle"
+  "$STDLIB/shm_ring.runelle"
 )
 
 APP_LIBS=(
@@ -100,10 +101,12 @@ build_binary() {
   "$BIN_DIR/rc4opt_3" < "$comb" > "$TMP_DIR/app.o"
   echo "[build] compiling portable C11 runtimes + sylphira_host_bridge.c..."
   compile_rt "$RT/runtime-stage4-portable.c" "$TMP_DIR/rt_base.o"
+  compile_rt "$RT/runtime-stage4-synergy.c" "$TMP_DIR/rt_synergy.o"
   compile_rt "$ROOT/runtime/sylphira_host_bridge.c" "$TMP_DIR/rt_bridge.o"
   echo "[build] linking $out_bin..."
   "$CC" -O2 \
     "$TMP_DIR/rt_base.o" \
+    "$TMP_DIR/rt_synergy.o" \
     "$TMP_DIR/rt_bridge.o" \
     "$TMP_DIR/app.o" \
     -Wl,-z,noexecstack \

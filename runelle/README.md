@@ -17,7 +17,7 @@ renderer and Embed Protocol v1 stdio sidecar (`sylphira-embed` drop-in).
 | VRM 3D Pipeline | [`src/springbone.runelle`](src/springbone.runelle), [`src/mtoon.runelle`](src/mtoon.runelle), [`src/vrm.runelle`](src/vrm.runelle) | Binary GLB (`glTF` magic `0x46546C67`) VRM 0.x & 1.0 parser, humanoid bone roles, morph targets & expression overrides (`isBinary`, `overrideBlink`/`overrideMouth`/`overrideLookAt`), MToon material descriptor parsing, Verlet SpringBone & sphere collider solver, `extremeLimits` caps |
 | Live2D Pipeline | [`src/live2d.runelle`](src/live2d.runelle) | `.model3.json` & `.vtube.json` loader, strict `SYLPHIRA_CUBISM_CORE_PATH` vs `cubismCorePath` contract enforcement, parameter/blink/lip-sync player & safe 2D layered mesh rendering (does not `dlopen` arbitrary untrusted Core binaries) |
 | Tracking | [`src/tracking.runelle`](src/tracking.runelle) | VMC/OSC binary message/`#bundle` parser, iFacialMocap UDP text parser, and JSON UDP tracking parser |
-| Protocol & CLI | [`src/embed.runelle`](src/embed.runelle), [`src/main.runelle`](src/main.runelle) | Exact Embed Protocol v1 state machine (4-byte LE uint32 length prefix, `1..=8192` JSON cap, `1..=640` dimensions, `33 ms` pacing, `nextFrameMs`, premultiplied BGRA output, stable error codes without local path leaks) + headless CLI |
+| Protocol & CLI | [`src/embed.runelle`](src/embed.runelle), [`src/main.runelle`](src/main.runelle) | Exact Embed Protocol v1 state machine (4-byte LE uint32 length prefix, `1..=8192` JSON cap, `1..=640` dimensions, `33 ms` pacing, `nextFrameMs`, premultiplied BGRA output, optional zero-copy `shmName` `R4SH` BGRA8 publishing via `shm_ring.runelle` + `runtime-stage4-synergy.c`, stable error codes without local path leaks) + headless CLI |
 
 ## Usage
 
@@ -26,7 +26,7 @@ renderer and Embed Protocol v1 stdio sidecar (`sylphira-embed` drop-in).
 ```sh
 cd runelle
 ./build.sh --check          # runelle check + runelle-pkg resolve
-./build.sh                  # builds target/sylphira (176,368 bytes)
+./build.sh                  # builds target/sylphira (196,032 bytes)
 ./build.sh --test           # builds & runs target/sylphira_unit_test
 ./build.sh --cross-check    # linux-x64, win64, linux-arm64, darwin-arm64
 node --test --test-timeout=30000 tests/embed_e2e.test.mjs
@@ -42,9 +42,17 @@ node tests/bench.mjs
 Speaks the exact binary length-prefixed JSON + premultiplied BGRA protocol
 documented in [`../docs/embed-protocol.md`](../docs/embed-protocol.md):
 `hello` -> `open` (`sprite` | `live2d` | `vrm`, optional `framing`: `"full"` |
-`"waist"` | `"bust"`, optional `extremeLimits`) -> `update` (`state`, `open`,
-`form`) -> `close` (or clean EOF exit `0`; invalid length or truncated packet
-exits non-zero).
+`"waist"` | `"bust"`, optional `extremeLimits`, optional `shmName`) -> `update`
+(`state`, `open`, `form`) -> `close` (or clean EOF exit `0`; invalid length or
+truncated packet exits non-zero).
+
+When `open` includes optional `"shmName"`, Sylphira opens the **caller-created**
+`R4SH` shared-memory ring segment (rejecting empty/`..`/embedded `/`, missing
+segments, or undersized capacity without leaking paths) and writes premultiplied
+`BGRA8` frames via `shm_write_bgra` on `open` and subsequent `update` calls,
+returning `{"version":1,"ok":true,"bytes":0,"width":W,"height":H,"shmSeq":N}`
+(with optional `"nextFrameMs"` when `> 0`). When `"shmName"` is omitted, binary
+stdio BGRA frames are unchanged.
 
 ### Headless CLI Modes
 
@@ -64,10 +72,10 @@ exits non-zero).
 | Check | Result | Notes |
 | --- | --- | --- |
 | `./build.sh --check` | PASS | All 12 `.runelle` files + `runelle-pkg resolve` clean |
-| `./build.sh` | PASS | `target/sylphira` = `176,368` bytes (`172.2 KiB`), C11 `-std=c11 -O2 -Wall -Wextra -Werror` |
+| `./build.sh` | PASS | `target/sylphira` = `196,032` bytes (`191.4 KiB`), C11 `-std=c11 -O2 -Wall -Wextra -Werror` |
 | `./build.sh --test` | PASS | `AvatarState`/Arbiter, `LipSync` RMS/FFT visemes, synthetic binary VRM GLB + MToon BGRA, Verlet SpringBone 120-step stability, sprite framing (`full`/`waist`/`bust`), Live2D `.vtube.json` + layered render, VMC/OSC + iFacialMocap + JSON UDP, 1,200-iteration zero-leak stress loop (`syl_live_allocs() == 0`) |
-| `./build.sh --cross-check` | PASS (4/4) | `linux-x64` (`130K`), `win64` (`209K`), `linux-arm64` (`225K`), `darwin-arm64` (`195K`) |
-| `node --test tests/embed_e2e.test.mjs` | PASS (3/3) | Static PNG + multi-state sprite dir + banded bust framing, binary VRM 1.0 GLB (`full`/`waist`/`bust` + update + `--dump-sequence` 7 PNGs), Live2D manifest + `cubismCorePath` error safety (no leaked paths) + oversized packet non-zero exit |
+| `./build.sh --cross-check` | PASS (4/4) | `linux-x64` (`133K`), `win64` (`214K`), `linux-arm64` (`230K`), `darwin-arm64` (`199K`) |
+| `node --test tests/embed_e2e.test.mjs` | PASS (4/4) | Static PNG + multi-state sprite dir + banded bust framing, binary VRM 1.0 GLB (`full`/`waist`/`bust` + update + `--dump-sequence` 7 PNGs), Live2D manifest + `cubismCorePath` error safety (no leaked paths) + oversized packet non-zero exit, and real `/dev/shm` `shm_ring` byte-exact BGRA delivery + error safety + 7-trial paired latency |
 
 ## 7-Trial Benchmark
 
@@ -76,8 +84,17 @@ software rasterizer with outlines & Verlet SpringBone solver):
 
 | Metric | Median | Notes / Samples |
 | --- | ---: | --- |
-| Native binary size | `176,368` bytes | `172.2 KiB` (`target/sylphira`) |
-| Cold `hello` handshake | `3.45 ms` | `[7.54, 4.16, 3.63, 3.36, 3.34, 3.34, 3.45]` |
-| Sprite `update` round-trip (stdio) | `1.07 ms` | `[1.52, 1.33, 1.02, 1.09, 1.07, 1.02, 1.05]` |
-| VRM `640×640` (600 frames) | `124.2 FPS` | `8.05 ms` mean, `9.182 ms` p95, `4,736 KiB` max RSS |
-| VRM `1920×1080` (600 frames) | `41.7 FPS` | `23.969 ms` mean, `27.002 ms` p95, `17,736 KiB` max RSS |
+| Native binary size | `196,032` bytes | `191.4 KiB` (`target/sylphira`) |
+| Cold `hello` handshake | `3.77 ms` | `[9.29, 3.72, 5.02, 3.77, 5.77, 3.5, 3.7]` |
+| Sprite `update` round-trip (`128×128`, stdio) | `1.20 ms` | `[1.58, 1.2, 1.05, 1.28, 1.04, 1.12, 1.3]` |
+| VRM `640×640` (600 frames) | `127.2 FPS` | `7.86 ms` mean, `8.974 ms` p95, `4,756 KiB` max RSS |
+| VRM `1920×1080` (600 frames) | `45.9 FPS` | `21.776 ms` mean, `24.646 ms` p95, `17,756 KiB` max RSS |
+
+### Paired `shm_ring` Update Latency (7 Trials, `640×640` Sprite, `1,638,400 B` BGRA)
+
+Measured in `node --test tests/embed_e2e.test.mjs` against a real POSIX `/dev/shm` `R4SH` segment:
+
+| Transport | Median Latency | Speedup vs `shm_ring` |
+| --- | ---: | ---: |
+| `stdio` binary BGRA | `23.23 ms` | `1.62×` slower |
+| **`shm_ring` BGRA (`shm_write_bgra`)** | **`14.30 ms`** | baseline |

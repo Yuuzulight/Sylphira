@@ -448,3 +448,160 @@ test("Live2D manifest open, cubismCorePath validation & protocol error safety", 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const SHM_MAGIC = 0x52345348;
+const SHM_HDR_BYTES = 64;
+
+function createPosixShmRing(name, capBytes) {
+  const shmPath = path.join("/dev/shm", name);
+  const fd = fs.openSync(shmPath, "w+", 0o600);
+  fs.ftruncateSync(fd, SHM_HDR_BYTES + capBytes);
+  const hdr = Buffer.alloc(SHM_HDR_BYTES);
+  hdr.writeUInt32LE(SHM_MAGIC, 0);
+  hdr.writeUInt32LE(capBytes, 4);
+  fs.writeSync(fd, hdr, 0, SHM_HDR_BYTES, 0);
+  return {
+    name,
+    shmPath,
+    readFrame() {
+      const h1 = Buffer.alloc(SHM_HDR_BYTES);
+      fs.readSync(fd, h1, 0, SHM_HDR_BYTES, 0);
+      const magic = h1.readUInt32LE(0);
+      const cap = h1.readUInt32LE(4);
+      const seq1 = h1.readUInt32LE(8);
+      const width = h1.readUInt32LE(12);
+      const height = h1.readUInt32LE(16);
+      const fmt = h1.readUInt32LE(20);
+      const stride = h1.readUInt32LE(24);
+      const payloadLen = h1.readUInt32LE(28);
+      const lock1 = h1.readUInt32LE(32);
+      assert.equal(magic, SHM_MAGIC);
+      assert.equal(lock1 & 1, 0);
+      const pixels = Buffer.alloc(payloadLen);
+      if (payloadLen > 0) fs.readSync(fd, pixels, 0, payloadLen, SHM_HDR_BYTES);
+      const h2 = Buffer.alloc(SHM_HDR_BYTES);
+      fs.readSync(fd, h2, 0, SHM_HDR_BYTES, 0);
+      assert.equal(h2.readUInt32LE(32), lock1);
+      assert.equal(h2.readUInt32LE(8), seq1);
+      return { magic, cap, seq: seq1, width, height, fmt, stride, payloadLen, pixels };
+    },
+    unlink() {
+      try { fs.closeSync(fd); } catch {}
+      fs.rmSync(shmPath, { force: true });
+    },
+  };
+}
+
+function median(arr) {
+  const s = [...arr].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+}
+
+test("zero-copy shm_ring BGRA delivery, error safety & 7-trial paired latency", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-shm-"));
+  const tag = `${process.pid}-${Date.now()}`;
+  const ring = createPosixShmRing(`syl-e2e-${tag}`, 640 * 640 * 4);
+  const tiny = createPosixShmRing(`syl-tiny-${tag}`, 16);
+  const p = createSidecar();
+  const pStdio = createSidecar();
+  const pShm = createSidecar();
+  try {
+    const one = path.join(dir, "one.png");
+    makeSolidPng(one, 128, 64, 32, 128);
+    await p.exchange({ type: "hello", version: 1 });
+
+    // Error safety: empty, traversal, missing, undersized (no path leaks)
+    assert.equal((await p.exchange({
+      type: "open", version: 1, format: "sprite", modelPath: one, width: 2, height: 3, shmName: "",
+    })).header.error, "invalid_shm_name");
+    const trav = await p.exchange({
+      type: "open", version: 1, format: "sprite", modelPath: one, width: 2, height: 3, shmName: "../escape",
+    });
+    assert.equal(trav.header.error, "shm_open_failed");
+    assert.equal(JSON.stringify(trav.header).includes("/dev/shm"), false);
+    assert.equal(JSON.stringify(trav.header).includes(".."), false);
+    assert.equal((await p.exchange({
+      type: "open", version: 1, format: "sprite", modelPath: one, width: 2, height: 3, shmName: `syl-missing-${tag}`,
+    })).header.error, "shm_open_failed");
+    assert.equal((await p.exchange({
+      type: "open", version: 1, format: "sprite", modelPath: one, width: 2, height: 3, shmName: tiny.name,
+    })).header.error, "shm_write_failed");
+
+    // Static sprite exact premultiplied BGRA via shm_ring
+    const { header: h1, pixels: px1 } = await p.exchange({
+      type: "open", version: 1, format: "sprite", modelPath: one, width: 2, height: 3, shmName: ring.name,
+    });
+    assert.deepEqual(h1, { version: 1, ok: true, bytes: 0, width: 2, height: 3, shmSeq: 1 });
+    assert.equal(px1.length, 0);
+    const f1 = ring.readFrame();
+    assert.equal(f1.seq, 1);
+    assert.equal(f1.fmt, 2);
+    assert.equal(f1.width, 2);
+    assert.equal(f1.height, 3);
+    assert.equal(f1.stride, 8);
+    assert.equal(f1.payloadLen, 24);
+    assert.deepEqual([...f1.pixels.subarray(8, 16)], [16, 32, 64, 128, 0, 0, 0, 0]);
+    assertPremulBgra(f1.pixels);
+    await p.exchange({ type: "close" });
+    assert.equal((await p.waitExit()).code, 0);
+
+    // 7-trial paired latency comparison on 640x640 multi-state sprite (1,638,400 B BGRA)
+    const sdir = path.join(dir, "states");
+    fs.mkdirSync(sdir);
+    makeBandedPng(path.join(sdir, "idle.png"), 640, 640);
+    makeBandedPng(path.join(sdir, "thinking.png"), 640, 640);
+    makeBandedPng(path.join(sdir, "talking.png"), 640, 640);
+
+    await pStdio.exchange({ type: "hello", version: 1 });
+    await pShm.exchange({ type: "hello", version: 1 });
+    const oStd = await pStdio.exchange({ type: "open", version: 1, format: "sprite", modelPath: sdir, width: 640, height: 640 });
+    const oShm = await pShm.exchange({ type: "open", version: 1, format: "sprite", modelPath: sdir, width: 640, height: 640, shmName: ring.name });
+    const fInit = ring.readFrame();
+    assert.equal(oShm.header.shmSeq, fInit.seq);
+    assert.equal(Buffer.compare(fInit.pixels, oStd.pixels), 0, "SHM BGRA must match stdio BGRA byte-for-byte");
+
+    const stdioMs = [];
+    const shmMs = [];
+    const states = ["thinking", "idle"];
+    for (let i = 0; i < 7; i++) {
+      await sleep(40);
+      const st = states[i % 2];
+      const t0 = performance.now();
+      const rs = await pStdio.exchange({ type: "update", state: st });
+      stdioMs.push(performance.now() - t0);
+
+      const t1 = performance.now();
+      const rh = await pShm.exchange({ type: "update", state: st });
+      const fr = ring.readFrame();
+      shmMs.push(performance.now() - t1);
+
+      assert.equal(rs.pixels.length, 640 * 640 * 4);
+      assert.equal(rh.header.bytes, 0);
+      assert.equal(fr.seq, rh.header.shmSeq);
+      assert.equal(Buffer.compare(fr.pixels, rs.pixels), 0);
+    }
+    await pStdio.exchange({ type: "close" });
+    await pShm.exchange({ type: "close" });
+    await pStdio.waitExit();
+    await pShm.waitExit();
+
+    const medStdio = Number(median(stdioMs).toFixed(2));
+    const medShm = Number(median(shmMs).toFixed(2));
+    t.diagnostic(JSON.stringify({
+      paired_trials: 7,
+      size: "640x640",
+      frame_bytes: 640 * 640 * 4,
+      stdio_bgra_median_ms: medStdio,
+      shm_ring_bgra_median_ms: medShm,
+      speedup: Number((medStdio / medShm).toFixed(2)),
+    }));
+  } finally {
+    p.kill();
+    pStdio.kill();
+    pShm.kill();
+    ring.unlink();
+    tiny.unlink();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

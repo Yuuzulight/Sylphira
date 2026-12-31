@@ -11,10 +11,11 @@ const BACKEND_SPRITE: Int = 1
 const BACKEND_LIVE2D: Int = 2
 const BACKEND_VRM: Int = 3
 
-// Session handle (40 bytes = 10 i32):
+// Session handle (48 bytes = 12 i32):
 //   [0]=backend (1..3), [1]=obj_h (sprite/l2d/vrm), [2]=last_step_ms,
 //   [3]=state (0..11), [4]=lip_h (owned LipSync), [5]=pending (0|1),
-//   [6]=out_w, [7]=out_h, [8]=framing, [9]=greeted (not used here)
+//   [6]=out_w, [7]=out_h, [8]=framing, [9]=greeted (not used here),
+//   [10]=shm_h (0=stdio BGRA, >0=open shm_ring handle), [11]=shm_seq
 
 //@needs heap
 fn emb_send_ok_hello() -> Int {
@@ -63,6 +64,27 @@ fn emb_send_frame(w: Int, h: Int, pix_h: Int, next_ms: Int) -> Int {
 }
 
 //@needs heap
+fn emb_send_shm_frame(w: Int, h: Int, seq: Int, next_ms: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"version\":1,\"ok\":true,\"bytes\":0,\"width\":")
+  buf_push_i32(b, w)
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, h)
+  bp_lit(b, ",\"shmSeq\":")
+  buf_push_i32(b, seq)
+  if next_ms > 0 {
+    bp_lit(b, ",\"nextFrameMs\":")
+    buf_push_i32(b, next_ms)
+  }
+  bp_lit(b, "}")
+  let hdr = buf_to_str(b)
+  buf_free(b)
+  let rc = syl_frame_write(hdr, 0)
+  r4_free(hdr)
+  return rc
+}
+
+//@needs heap
 fn emb_send_err(code_lit: Int) -> Int {
   let b = buf_new()
   bp_lit(b, "{\"version\":1,\"ok\":false,\"bytes\":0,\"error\":")
@@ -79,6 +101,8 @@ fn emb_send_err(code_lit: Int) -> Int {
 //@needs heap
 fn emb_session_free(sess: Int) -> Int {
   if sess <= 0 { return 0 }
+  let shm_h = r4_get32(sess, 10)
+  if shm_h > 0 { shm_close(shm_h) }
   let bk = r4_get32(sess, 0)
   let obj = r4_get32(sess, 1)
   if obj > 0 {
@@ -128,8 +152,22 @@ fn emb_session_reply(sess: Int, changed: Int) -> Int {
   if bk == BACKEND_SPRITE { pix = sprite_prepare_frame(obj) }
   else if bk == BACKEND_LIVE2D { pix = l2d_prepare_frame(obj) }
   else if bk == BACKEND_VRM { pix = vrm_prepare_frame(obj) }
-  if pix <= 0 || r4_len(pix) != w * h * 4 {
-    return emb_send_err("invalid_renderer_frame")
+  let expected = w * h * 4
+  if pix <= 0 || r4_len(pix) != expected {
+    emb_send_err("invalid_renderer_frame")
+    return -1
+  }
+  let shm_h = r4_get32(sess, 10)
+  if shm_h > 0 {
+    let prev = shm_seq(shm_h)
+    let next_seq = if prev >= 0 && prev < 2147483647 { prev + 1 } else { 1 }
+    let wrote = shm_write_bgra(shm_h, w, h, next_seq, pix)
+    if wrote != expected {
+      emb_send_err("shm_write_failed")
+      return -1
+    }
+    r4_set32(sess, 11, next_seq)
+    return emb_send_shm_frame(w, h, next_seq, next_ms)
   }
   return emb_send_frame(w, h, pix, next_ms)
 }
@@ -197,6 +235,16 @@ fn emb_handle_open(req: Int) -> Int {
       return 0
     }
     req_core = r4_get32(core_n, 1)
+  }
+
+  let mut shm_name_h = 0
+  let shm_n = jr_obj_get_lit(req, "shmName")
+  if shm_n > 0 && jr_kind(shm_n) != JR_NULL {
+    if jr_kind(shm_n) != JR_STR || r4_len(r4_get32(shm_n, 1)) == 0 {
+      emb_send_err("invalid_shm_name")
+      return 0
+    }
+    shm_name_h = r4_get32(shm_n, 1)
   }
 
   let w = r4_get32(w_n, 2)
@@ -270,7 +318,7 @@ fn emb_handle_open(req: Int) -> Int {
   }
   r4_free(err_box)
 
-  let sess = r4_alloc(40)
+  let sess = r4_alloc(48)
   r4_set32(sess, 0, bk)
   r4_set32(sess, 1, obj)
   r4_set32(sess, 2, syl_clock_ms())
@@ -281,7 +329,21 @@ fn emb_handle_open(req: Int) -> Int {
   r4_set32(sess, 7, h)
   r4_set32(sess, 8, framing)
   r4_set32(sess, 9, 1)
-  emb_session_reply(sess, 1)
+  r4_set32(sess, 10, 0)
+  r4_set32(sess, 11, 0)
+  if shm_name_h > 0 {
+    let shm_h = shm_open(shm_name_h)
+    if shm_h <= 0 {
+      emb_session_free(sess)
+      emb_send_err("shm_open_failed")
+      return 0
+    }
+    r4_set32(sess, 10, shm_h)
+  }
+  if emb_session_reply(sess, 1) < 0 {
+    emb_session_free(sess)
+    return 0
+  }
   return sess
 }
 
