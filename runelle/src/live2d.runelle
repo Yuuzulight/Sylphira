@@ -1,0 +1,190 @@
+// Sylphira Runelle 1.1.0: Live2D .model3.json / .vtube.json Loader & Player
+module live2d
+
+export const L2D_ERR_NONE: Int = 0
+export const L2D_ERR_CORE_UNCONFIGURED: Int = 1
+export const L2D_ERR_CORE_INVALID: Int = 2
+export const L2D_ERR_CORE_MISMATCH: Int = 3
+export const L2D_ERR_OPEN_FAILED: Int = 4
+
+// Handle (48 bytes = 12 i32):
+//   [0]=l2d_scene_id, [1]=state, [2]=open_bits, [3]=form_bits,
+//   [4]=eye_open_bits, [5]=angle_x_bits, [6]=angle_y_bits, [7]=time_ms,
+//   [8]=out_w, [9]=out_h, [10]=framing, [11]=frame_bgra_h
+
+//@needs heap
+fn l2d_free(ld: Int) -> Int {
+  if ld <= 0 { return 0 }
+  let lid = r4_get32(ld, 0)
+  if lid > 0 { syl_l2d_free(lid) }
+  let fh = r4_get32(ld, 11)
+  if fh > 0 { r4_free(fh) }
+  return r4_free(ld)
+}
+
+//@needs heap
+fn l2d_expected_core_name() -> Int {
+  // Note: Linux/macOS/Windows expected library basename
+  let env_os = syl_env_get("OS")
+  if env_os > 0 {
+    let is_win = s_ends_ci_lit(env_os, "Windows_NT")
+    r4_free(env_os)
+    if is_win != 0 { return "live2dcubismcore.dll" }
+  }
+  return "liblive2dcubismcore.so"
+}
+
+//@needs heap
+fn l2d_validate_core(req_core_h: Int, err_box: Int) -> Int {
+  let cfg_raw = syl_env_get("SYLPHIRA_CUBISM_CORE_PATH")
+  if cfg_raw <= 0 || r4_len(cfg_raw) == 0 {
+    if cfg_raw > 0 { r4_free(cfg_raw) }
+    r4_set32(err_box, 0, L2D_ERR_CORE_UNCONFIGURED)
+    return 0
+  }
+  let cfg = syl_path_canonical(cfg_raw)
+  r4_free(cfg_raw)
+  if cfg <= 0 || syl_path_is_file(cfg) == 0 {
+    if cfg > 0 { r4_free(cfg) }
+    r4_set32(err_box, 0, L2D_ERR_CORE_INVALID)
+    return 0
+  }
+  let bname = s_basename(cfg)
+  let ok_name = s_eq_ci_lit(bname, "liblive2dcubismcore.so")
+    | s_eq_ci_lit(bname, "liblive2dcubismcore.dylib")
+    | s_eq_ci_lit(bname, "live2dcubismcore.dll")
+  r4_free(bname)
+  if ok_name == 0 {
+    r4_free(cfg)
+    r4_set32(err_box, 0, L2D_ERR_CORE_INVALID)
+    return 0
+  }
+  if req_core_h > 0 && r4_len(req_core_h) > 0 {
+    let req_canon = syl_path_canonical(req_core_h)
+    let matched = if req_canon > 0 { str_eq(req_canon, cfg) } else { 0 }
+    if req_canon > 0 { r4_free(req_canon) }
+    if matched == 0 {
+      r4_free(cfg)
+      r4_set32(err_box, 0, L2D_ERR_CORE_MISMATCH)
+      return 0
+    }
+  }
+  r4_free(cfg)
+  return 1
+}
+
+// Parses .model3.json manifest and optional sibling textures/vtube metadata.
+// Returns l2d scene id (>0) or 0 on invalid/empty manifest.
+//@needs heap
+fn l2d_load_manifest(canon_model_path: Int, extreme_limits: Int) -> Int {
+  let max_json = if extreme_limits != 0 { 8388608 } else { 2097152 }
+  let raw = syl_file_read_max(canon_model_path, max_json)
+  if raw <= 0 { return 0 }
+  let doc = jr_parse(raw)
+  r4_free(raw)
+  if jr_is_err(doc) != 0 || jr_kind(doc) != JR_OBJ {
+    jr_free(doc)
+    return 0
+  }
+  let ver = jr_obj_get_i32(doc, "Version", 0)
+  let refs = jr_obj_get_lit(doc, "FileReferences")
+  if ver < 3 || refs <= 0 || jr_kind(refs) != JR_OBJ {
+    jr_free(doc)
+    return 0
+  }
+  let moc_rel = jr_obj_get_str(refs, "Moc")
+  if moc_rel <= 0 || r4_len(moc_rel) == 0 {
+    jr_free(doc)
+    return 0
+  }
+  let lid = syl_l2d_scene_new()
+  if lid <= 0 {
+    jr_free(doc)
+    return 0
+  }
+  let dir = s_dirname(canon_model_path)
+  let texs = jr_obj_get_lit(refs, "Textures")
+  if texs > 0 && jr_kind(texs) == JR_ARR {
+    let max_tex = if extreme_limits != 0 { 64 } else { 16 }
+    let nt = u_min(jr_arr_len(texs), max_tex)
+    let mut i = 0
+    while i < nt {
+      let node = jr_arr_get(texs, i)
+      if jr_kind(node) == JR_STR {
+        let tp = s_path_join(dir, r4_get32(node, 1))
+        if syl_path_is_file(tp) != 0 {
+          syl_l2d_add_layer_png(lid, tp)
+        }
+        r4_free(tp)
+      }
+      i = i + 1
+    }
+  }
+  r4_free(dir)
+  jr_free(doc)
+  return lid
+}
+
+//@needs heap
+fn l2d_open(canon_model_path: Int, req_core_h: Int, out_w: Int, out_h: Int, framing: Int, extreme_limits: Int, err_box: Int) -> Int {
+  if l2d_validate_core(req_core_h, err_box) == 0 {
+    return 0
+  }
+  let lid = l2d_load_manifest(canon_model_path, extreme_limits)
+  if lid <= 0 {
+    r4_set32(err_box, 0, L2D_ERR_OPEN_FAILED)
+    return 0
+  }
+  let ld = r4_alloc(48)
+  r4_set32(ld, 0, lid)
+  r4_set32(ld, 1, ST_IDLE)
+  r4_set32(ld, 2, 0)
+  r4_set32(ld, 3, 0)
+  r4_set32(ld, 4, syl_f32_from_i32(1))
+  r4_set32(ld, 5, 0)
+  r4_set32(ld, 6, 0)
+  r4_set32(ld, 7, 0)
+  r4_set32(ld, 8, out_w)
+  r4_set32(ld, 9, out_h)
+  r4_set32(ld, 10, framing)
+  r4_set32(ld, 11, r4_alloc(out_w * out_h * 4))
+  return ld
+}
+
+//@needs heap
+fn l2d_parse_vtube_count(json_h: Int) -> Int {
+  let doc = jr_parse(json_h)
+  if jr_is_err(doc) != 0 || jr_kind(doc) != JR_OBJ {
+    jr_free(doc)
+    return -1
+  }
+  let ps = jr_obj_get_lit(doc, "ParameterSettings")
+  let cnt = if ps > 0 { jr_arr_len(ps) } else { 0 }
+  jr_free(doc)
+  return cnt
+}
+
+//@needs heap
+fn l2d_advance(ld: Int, dt_ms: Int) -> Int {
+  let t = r4_get32(ld, 7) + dt_ms
+  r4_set32(ld, 7, t)
+  let cyc = t % 4000
+  let eye_b = if cyc >= 3840 || r4_get32(ld, 1) == ST_DREAMING { 0 } else { syl_f32_from_i32(1) }
+  r4_set32(ld, 4, eye_b)
+  return 1
+}
+
+//@needs heap
+fn l2d_prepare_frame(ld: Int) -> Int {
+  let pose = r4_alloc(24)
+  r4_set32(pose, 0, r4_get32(ld, 5))
+  r4_set32(pose, 1, r4_get32(ld, 6))
+  r4_set32(pose, 2, 0)
+  r4_set32(pose, 3, r4_get32(ld, 2))
+  r4_set32(pose, 4, r4_get32(ld, 4))
+  r4_set32(pose, 5, 0)
+  let fh = r4_get32(ld, 11)
+  syl_l2d_render(r4_get32(ld, 0), fh, r4_get32(ld, 8), r4_get32(ld, 9), r4_get32(ld, 10), pose)
+  r4_free(pose)
+  return fh
+}

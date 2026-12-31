@@ -1,0 +1,552 @@
+// Sylphira Runelle 1.1.0: Zero-Dep RFC 8259 JSON Parser, DOM & Serializer
+module json_raw
+
+// Node kinds:
+//   JR_ERR  = 0: [1]=err_pos, [2]=err_msg_h (owned), [3]=0
+//   JR_NULL = 1
+//   JR_BOOL = 2: [1]=0|1
+//   JR_NUM  = 3: [1]=raw_str_h (owned), [2]=i32_val (if [3]==1), [3]=is_exact_i32
+//   JR_STR  = 4: [1]=str_h (owned)
+//   JR_ARR  = 5: [1]=vec of child node handles
+//   JR_OBJ  = 6: [1]=vec of key str handles, [2]=vec of val node handles
+export const JR_ERR: Int = 0
+export const JR_NULL: Int = 1
+export const JR_BOOL: Int = 2
+export const JR_NUM: Int = 3
+export const JR_STR: Int = 4
+export const JR_ARR: Int = 5
+export const JR_OBJ: Int = 6
+
+const JR_MAX_DEPTH: Int = 64
+
+//@needs heap
+fn jr_node(kind: Int, d1: Int, d2: Int, d3: Int) -> Int {
+  let v = r4_alloc(16)
+  r4_set32(v, 0, kind)
+  r4_set32(v, 1, d1)
+  r4_set32(v, 2, d2)
+  r4_set32(v, 3, d3)
+  return v
+}
+
+//@needs heap
+fn jr_err(pos: Int, msg_lit: Int) -> Int {
+  return jr_node(JR_ERR, pos, msg_lit, 0)
+}
+
+//@needs heap
+fn jr_kind(v: Int) -> Int {
+  if v <= 0 { return JR_ERR }
+  return r4_get32(v, 0)
+}
+
+//@needs heap
+fn jr_is_err(v: Int) -> Int {
+  if v <= 0 { return 1 }
+  if r4_get32(v, 0) == JR_ERR { return 1 }
+  return 0
+}
+
+//@needs heap
+fn jr_arr_len(arr: Int) -> Int {
+  if jr_kind(arr) != JR_ARR { return 0 }
+  return vec_len(r4_get32(arr, 1))
+}
+
+//@needs heap
+fn jr_arr_get(arr: Int, idx: Int) -> Int {
+  if jr_kind(arr) != JR_ARR { return 0 }
+  return vec_get(r4_get32(arr, 1), idx)
+}
+
+//@needs heap
+fn jr_obj_len(obj: Int) -> Int {
+  if jr_kind(obj) != JR_OBJ { return 0 }
+  return vec_len(r4_get32(obj, 1))
+}
+
+//@needs heap
+fn jr_obj_key_at(obj: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(obj, 1), idx)
+}
+
+//@needs heap
+fn jr_obj_val_at(obj: Int, idx: Int) -> Int {
+  return vec_get(r4_get32(obj, 2), idx)
+}
+
+//@needs heap
+fn jr_free(v: Int) -> Int {
+  if v <= 0 { return 0 }
+  let k = r4_get32(v, 0)
+  if k == JR_ERR {
+    let msg = r4_get32(v, 2)
+    if msg > 0 { r4_free(msg) }
+  } else if k == JR_NUM || k == JR_STR {
+    let sh = r4_get32(v, 1)
+    if sh > 0 { r4_free(sh) }
+  } else if k == JR_ARR {
+    let items = r4_get32(v, 1)
+    let n = vec_len(items)
+    let mut i = 0
+    while i < n {
+      jr_free(vec_get(items, i))
+      i = i + 1
+    }
+    vec_free(items)
+  } else if k == JR_OBJ {
+    let ks = r4_get32(v, 1)
+    let vs = r4_get32(v, 2)
+    let n = vec_len(ks)
+    let mut i = 0
+    while i < n {
+      r4_free(vec_get(ks, i))
+      jr_free(vec_get(vs, i))
+      i = i + 1
+    }
+    vec_free(ks)
+    vec_free(vs)
+  }
+  return r4_free(v)
+}
+
+//@needs heap
+fn jr_obj_get_lit(obj: Int, key_lit: Int) -> Int {
+  if jr_kind(obj) != JR_OBJ {
+    r4_free(key_lit)
+    return 0
+  }
+  let ks = r4_get32(obj, 1)
+  let vs = r4_get32(obj, 2)
+  let n = vec_len(ks)
+  let mut i = 0
+  while i < n {
+    if str_eq(vec_get(ks, i), key_lit) != 0 {
+      r4_free(key_lit)
+      return vec_get(vs, i)
+    }
+    i = i + 1
+  }
+  r4_free(key_lit)
+  return 0
+}
+
+//@needs heap
+fn jr_obj_get_ci_lit(obj: Int, key_lit: Int) -> Int {
+  if jr_kind(obj) != JR_OBJ {
+    r4_free(key_lit)
+    return 0
+  }
+  let ks = r4_get32(obj, 1)
+  let vs = r4_get32(obj, 2)
+  let n = vec_len(ks)
+  let mut i = 0
+  while i < n {
+    if s_eq_ci(vec_get(ks, i), key_lit) != 0 {
+      r4_free(key_lit)
+      return vec_get(vs, i)
+    }
+    i = i + 1
+  }
+  r4_free(key_lit)
+  return 0
+}
+
+//@needs heap
+fn jr_obj_get_str(obj: Int, key_lit: Int) -> Int {
+  let node = jr_obj_get_lit(obj, key_lit)
+  if node <= 0 || jr_kind(node) != JR_STR { return 0 }
+  return r4_get32(node, 1)
+}
+
+//@needs heap
+fn jr_obj_get_bool(obj: Int, key_lit: Int, def_val: Int) -> Int {
+  let node = jr_obj_get_lit(obj, key_lit)
+  if node <= 0 || jr_kind(node) != JR_BOOL { return def_val }
+  return r4_get32(node, 1)
+}
+
+//@needs heap
+fn jr_obj_get_i32(obj: Int, key_lit: Int, def_val: Int) -> Int {
+  let node = jr_obj_get_lit(obj, key_lit)
+  if node <= 0 || jr_kind(node) != JR_NUM { return def_val }
+  if r4_get32(node, 3) != 0 { return r4_get32(node, 2) }
+  return def_val
+}
+
+//@needs heap
+fn jr_num_f32_bits(node: Int, def_bits: Int) -> Int {
+  if node <= 0 || jr_kind(node) != JR_NUM { return def_bits }
+  if r4_get32(node, 3) != 0 { return syl_f32_from_i32(r4_get32(node, 2)) }
+  return syl_f32_parse(r4_get32(node, 1))
+}
+
+//@needs heap
+fn jr_obj_get_f32_bits(obj: Int, key_lit: Int, def_bits: Int) -> Int {
+  let node = jr_obj_get_lit(obj, key_lit)
+  return jr_num_f32_bits(node, def_bits)
+}
+
+// --- Parser internals ---
+// Parser state: [0]=src_h, [1]=len, [2]=pos, [3]=depth
+
+//@needs heap
+fn jr_i_skip_ws(p: Int) -> Int {
+  let src = r4_get32(p, 0)
+  let n = r4_get32(p, 1)
+  let mut pos = r4_get32(p, 2)
+  while pos < n {
+    let c = r4_get8(src, pos)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      pos = pos + 1
+    } else {
+      r4_set32(p, 2, pos)
+      return pos
+    }
+  }
+  r4_set32(p, 2, pos)
+  return pos
+}
+
+//@needs heap
+fn jr_i_parse_hex4(src: Int, pos: Int, n: Int) -> Int {
+  if pos + 4 > n { return -1 }
+  let d0 = u_hex_val(r4_get8(src, pos))
+  let d1 = u_hex_val(r4_get8(src, pos + 1))
+  let d2 = u_hex_val(r4_get8(src, pos + 2))
+  let d3 = u_hex_val(r4_get8(src, pos + 3))
+  if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
+  return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+//@needs heap
+fn jr_i_emit_utf8(b: Int, cp: Int) -> Int {
+  if cp < 128 {
+    return buf_push_byte(b, cp)
+  } else if cp < 2048 {
+    buf_push_byte(b, 192 | shr(cp, 6))
+    return buf_push_byte(b, 128 | (cp & 63))
+  } else if cp < 65536 {
+    buf_push_byte(b, 224 | shr(cp, 12))
+    buf_push_byte(b, 128 | (shr(cp, 6) & 63))
+    return buf_push_byte(b, 128 | (cp & 63))
+  }
+  buf_push_byte(b, 240 | shr(cp, 18))
+  buf_push_byte(b, 128 | (shr(cp, 12) & 63))
+  buf_push_byte(b, 128 | (shr(cp, 6) & 63))
+  return buf_push_byte(b, 128 | (cp & 63))
+}
+
+//@needs heap
+fn jr_i_parse_string_raw(p: Int) -> Int {
+  let src = r4_get32(p, 0)
+  let n = r4_get32(p, 1)
+  let mut pos = r4_get32(p, 2)
+  if pos >= n || r4_get8(src, pos) != 34 { return -1 }
+  pos = pos + 1
+  let b = buf_new()
+  while pos < n {
+    let c = r4_get8(src, pos)
+    if c == 34 {
+      r4_set32(p, 2, pos + 1)
+      let out = buf_to_str(b)
+      buf_free(b)
+      return out
+    }
+    if c < 32 {
+      buf_free(b)
+      return -1
+    }
+    if c == 92 {
+      pos = pos + 1
+      if pos >= n {
+        buf_free(b)
+        return -1
+      }
+      let esc = r4_get8(src, pos)
+      if esc == 34 { buf_push_byte(b, 34) }
+      else if esc == 92 { buf_push_byte(b, 92) }
+      else if esc == 47 { buf_push_byte(b, 47) }
+      else if esc == 98 { buf_push_byte(b, 8) }
+      else if esc == 102 { buf_push_byte(b, 12) }
+      else if esc == 110 { buf_push_byte(b, 10) }
+      else if esc == 114 { buf_push_byte(b, 13) }
+      else if esc == 116 { buf_push_byte(b, 9) }
+      else if esc == 117 {
+        let cp = jr_i_parse_hex4(src, pos + 1, n)
+        if cp < 0 {
+          buf_free(b)
+          return -1
+        }
+        pos = pos + 4
+        if cp >= 55296 && cp <= 56319 {
+          if pos + 6 < n && r4_get8(src, pos + 1) == 92 && r4_get8(src, pos + 2) == 117 {
+            let lo = jr_i_parse_hex4(src, pos + 3, n)
+            if lo >= 56320 && lo <= 57343 {
+              pos = pos + 6
+              let full_cp = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+              jr_i_emit_utf8(b, full_cp)
+            } else {
+              buf_free(b)
+              return -1
+            }
+          } else {
+            buf_free(b)
+            return -1
+          }
+        } else {
+          jr_i_emit_utf8(b, cp)
+        }
+      } else {
+        buf_free(b)
+        return -1
+      }
+      pos = pos + 1
+    } else {
+      buf_push_byte(b, c)
+      pos = pos + 1
+    }
+  }
+  buf_free(b)
+  return -1
+}
+
+//@needs heap
+fn jr_i_parse_number(p: Int) -> Int {
+  let src = r4_get32(p, 0)
+  let n = r4_get32(p, 1)
+  let start = r4_get32(p, 2)
+  let mut pos = start
+  let mut neg = 0
+  if pos < n && r4_get8(src, pos) == 45 {
+    neg = 1
+    pos = pos + 1
+  }
+  if pos >= n { return jr_err(pos, "bad num") }
+  let d0 = r4_get8(src, pos)
+  if d0 == 48 {
+    pos = pos + 1
+  } else if d0 >= 49 && d0 <= 57 {
+    pos = pos + 1
+    while pos < n && r4_get8(src, pos) >= 48 && r4_get8(src, pos) <= 57 {
+      pos = pos + 1
+    }
+  } else {
+    return jr_err(pos, "bad num")
+  }
+  let mut is_int = 1
+  if pos < n && r4_get8(src, pos) == 46 {
+    is_int = 0
+    pos = pos + 1
+    if pos >= n || r4_get8(src, pos) < 48 || r4_get8(src, pos) > 57 { return jr_err(pos, "bad frac") }
+    while pos < n && r4_get8(src, pos) >= 48 && r4_get8(src, pos) <= 57 { pos = pos + 1 }
+  }
+  if pos < n && (r4_get8(src, pos) == 101 || r4_get8(src, pos) == 69) {
+    is_int = 0
+    pos = pos + 1
+    if pos < n && (r4_get8(src, pos) == 43 || r4_get8(src, pos) == 45) { pos = pos + 1 }
+    if pos >= n || r4_get8(src, pos) < 48 || r4_get8(src, pos) > 57 { return jr_err(pos, "bad exp") }
+    while pos < n && r4_get8(src, pos) >= 48 && r4_get8(src, pos) <= 57 { pos = pos + 1 }
+  }
+  r4_set32(p, 2, pos)
+  let raw = s_slice(src, start, pos)
+  let mut exact = 0
+  let mut ival = 0
+  if is_int != 0 {
+    let mut i = if neg != 0 { 1 } else { 0 }
+    let rlen = r4_len(raw)
+    let mut acc = 0
+    let mut ovf = 0
+    while i < rlen {
+      let d = r4_get8(raw, i) - 48
+      if acc > (2147483647 - d) / 10 {
+        ovf = 1
+      } else {
+        acc = acc * 10 + d
+      }
+      i = i + 1
+    }
+    if ovf == 0 {
+      exact = 1
+      ival = if neg != 0 { -acc } else { acc }
+    }
+  }
+  return jr_node(JR_NUM, raw, ival, exact)
+}
+
+//@needs heap
+fn jr_i_parse_val(p: Int) -> Int {
+  let depth = r4_get32(p, 3)
+  if depth > JR_MAX_DEPTH { return jr_err(r4_get32(p, 2), "depth") }
+  let pos = jr_i_skip_ws(p)
+  let src = r4_get32(p, 0)
+  let n = r4_get32(p, 1)
+  if pos >= n { return jr_err(pos, "eof") }
+  let c = r4_get8(src, pos)
+  if c == 34 {
+    let s = jr_i_parse_string_raw(p)
+    if s < 0 { return jr_err(pos, "bad str") }
+    return jr_node(JR_STR, s, 0, 0)
+  }
+  if c == 123 {
+    r4_set32(p, 2, pos + 1)
+    r4_set32(p, 3, depth + 1)
+    let ks = vec_new()
+    let vs = vec_new()
+    let obj = jr_node(JR_OBJ, ks, vs, 0)
+    let p0 = jr_i_skip_ws(p)
+    if p0 < n && r4_get8(src, p0) == 125 {
+      r4_set32(p, 2, p0 + 1)
+      r4_set32(p, 3, depth)
+      return obj
+    }
+    while 1 == 1 {
+      let kp = jr_i_skip_ws(p)
+      if kp >= n || r4_get8(src, kp) != 34 {
+        jr_free(obj)
+        r4_set32(p, 3, depth)
+        return jr_err(kp, "expect key")
+      }
+      let k = jr_i_parse_string_raw(p)
+      if k < 0 {
+        jr_free(obj)
+        r4_set32(p, 3, depth)
+        return jr_err(kp, "bad key")
+      }
+      let cp = jr_i_skip_ws(p)
+      if cp >= n || r4_get8(src, cp) != 58 {
+        r4_free(k)
+        jr_free(obj)
+        r4_set32(p, 3, depth)
+        return jr_err(cp, "expect colon")
+      }
+      r4_set32(p, 2, cp + 1)
+      let val = jr_i_parse_val(p)
+      if jr_is_err(val) != 0 {
+        r4_free(k)
+        jr_free(obj)
+        r4_set32(p, 3, depth)
+        return val
+      }
+      vec_push(ks, k)
+      vec_push(vs, val)
+      let np = jr_i_skip_ws(p)
+      if np >= n {
+        jr_free(obj)
+        r4_set32(p, 3, depth)
+        return jr_err(np, "unterm obj")
+      }
+      let sep = r4_get8(src, np)
+      if sep == 125 {
+        r4_set32(p, 2, np + 1)
+        r4_set32(p, 3, depth)
+        return obj
+      }
+      if sep != 44 {
+        jr_free(obj)
+        r4_set32(p, 3, depth)
+        return jr_err(np, "expect comma")
+      }
+      r4_set32(p, 2, np + 1)
+    }
+    return obj
+  }
+  if c == 91 {
+    r4_set32(p, 2, pos + 1)
+    r4_set32(p, 3, depth + 1)
+    let items = vec_new()
+    let arr = jr_node(JR_ARR, items, 0, 0)
+    let p0 = jr_i_skip_ws(p)
+    if p0 < n && r4_get8(src, p0) == 93 {
+      r4_set32(p, 2, p0 + 1)
+      r4_set32(p, 3, depth)
+      return arr
+    }
+    while 1 == 1 {
+      let elem = jr_i_parse_val(p)
+      if jr_is_err(elem) != 0 {
+        jr_free(arr)
+        r4_set32(p, 3, depth)
+        return elem
+      }
+      vec_push(items, elem)
+      let np = jr_i_skip_ws(p)
+      if np >= n {
+        jr_free(arr)
+        r4_set32(p, 3, depth)
+        return jr_err(np, "unterm arr")
+      }
+      let sep = r4_get8(src, np)
+      if sep == 93 {
+        r4_set32(p, 2, np + 1)
+        r4_set32(p, 3, depth)
+        return arr
+      }
+      if sep != 44 {
+        jr_free(arr)
+        r4_set32(p, 3, depth)
+        return jr_err(np, "expect comma")
+      }
+      r4_set32(p, 2, np + 1)
+    }
+    return arr
+  }
+  if c == 116 && pos + 4 <= n && r4_get8(src, pos + 1) == 114 && r4_get8(src, pos + 2) == 117 && r4_get8(src, pos + 3) == 101 {
+    r4_set32(p, 2, pos + 4)
+    return jr_node(JR_BOOL, 1, 0, 0)
+  }
+  if c == 102 && pos + 5 <= n && r4_get8(src, pos + 1) == 97 && r4_get8(src, pos + 2) == 108 && r4_get8(src, pos + 3) == 115 && r4_get8(src, pos + 4) == 101 {
+    r4_set32(p, 2, pos + 5)
+    return jr_node(JR_BOOL, 0, 0, 0)
+  }
+  if c == 110 && pos + 4 <= n && r4_get8(src, pos + 1) == 117 && r4_get8(src, pos + 2) == 108 && r4_get8(src, pos + 3) == 108 {
+    r4_set32(p, 2, pos + 4)
+    return jr_node(JR_NULL, 0, 0, 0)
+  }
+  if c == 45 || (c >= 48 && c <= 57) {
+    return jr_i_parse_number(p)
+  }
+  return jr_err(pos, "bad tok")
+}
+
+//@needs heap
+fn jr_parse(src_h: Int) -> Int {
+  if src_h <= 0 { return jr_err(0, "empty") }
+  let n = r4_len(src_h)
+  let p = r4_alloc(16)
+  r4_set32(p, 0, src_h)
+  r4_set32(p, 1, n)
+  r4_set32(p, 2, 0)
+  r4_set32(p, 3, 0)
+  let val = jr_i_parse_val(p)
+  if jr_is_err(val) == 0 {
+    let end_p = jr_i_skip_ws(p)
+    if end_p != n {
+      jr_free(val)
+      r4_free(p)
+      return jr_err(end_p, "trailing")
+    }
+  }
+  r4_free(p)
+  return val
+}
+
+//@needs heap
+fn jr_write_escaped_str(b: Int, s: Int) -> Int {
+  buf_push_byte(b, 34)
+  if s > 0 {
+    let n = r4_len(s)
+    let mut i = 0
+    while i < n {
+      let c = r4_get8(s, i)
+      if c == 34 { buf_push_byte(b, 92); buf_push_byte(b, 34) }
+      else if c == 92 { buf_push_byte(b, 92); buf_push_byte(b, 92) }
+      else if c == 10 { buf_push_byte(b, 92); buf_push_byte(b, 110) }
+      else if c == 13 { buf_push_byte(b, 92); buf_push_byte(b, 114) }
+      else if c == 9 { buf_push_byte(b, 92); buf_push_byte(b, 116) }
+      else { buf_push_byte(b, c) }
+      i = i + 1
+    }
+  }
+  return buf_push_byte(b, 34)
+}

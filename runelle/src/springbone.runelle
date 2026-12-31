@@ -1,0 +1,27 @@
+// Sylphira Runelle 1.1.0: Verlet SpringBone Chain & Collider Descriptor Wrapper
+module springbone
+
+// Pure Runelle-handle SpringBone joint state (40 bytes = 10 f32):
+//   [0..2]=prev_tail, [3..5]=curr_tail, [6..8]=rest_dir, [9]=bone_len
+//@needs heap
+fn sb_joint_new(hx_b: Int, hy_b: Int, hz_b: Int, len_b: Int) -> Int {
+  let s = r4_alloc(40)
+  let zero = syl_f32_from_i32(0)
+  let neg1 = syl_f32_from_i32(-1)
+  r4_set32(s, 0, hx_b); r4_set32(s, 1, hy_b); r4_set32(s, 2, hz_b)
+  r4_set32(s, 3, hx_b); r4_set32(s, 4, hy_b); r4_set32(s, 5, hz_b)
+  r4_set32(s, 6, zero); r4_set32(s, 7, neg1); r4_set32(s, 8, zero)
+  r4_set32(s, 9, len_b)
+  return s
+}
+
+//@needs heap
+fn sb_joint_step(state_h: Int, head_h: Int, grav_h: Int, dt_b: Int, stiff_b: Int, drag_b: Int) -> Int {
+  return syl_verlet_step_h(state_h, head_h, grav_h, dt_b, stiff_b, drag_b)
+}
+
+//@needs heap
+fn sb_joint_free(state_h: Int) -> Int {
+  if state_h <= 0 { return 0 }
+  return r4_free(state_h)
+}

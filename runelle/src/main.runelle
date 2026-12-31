@@ -1,0 +1,287 @@
+// Sylphira Runelle 1.1.0: Standalone Native Entrypoint (Embed v1 Sidecar + Headless CLI)
+program
+
+//@needs heap, io
+fn syl_print_help() -> Int {
+  println_lit("sylphira 1.1.0 (Runelle 1.1.0 native)")
+  println_lit("  (no args)                                          Run Embed Protocol v1 stdio sidecar")
+  println_lit("  --headless-benchmark N [--size WxH] [--out-json F] [--model F]")
+  println_lit("  --dump-sequence DIR [--model F] [--size WxH]       Render 7 showcase pose PNGs")
+  println_lit("  --version                                          Print version")
+  println_lit("  --help                                             Show this help")
+  return 0
+}
+
+//@needs heap
+fn syl_sort_i32(arr_h: Int, n: Int) -> Int {
+  // Insertion sort (fast for benchmark frame counts)
+  let mut i = 1
+  while i < n {
+    let key = r4_get32(arr_h, i)
+    let mut j = i - 1
+    while j >= 0 && r4_get32(arr_h, j) > key {
+      r4_set32(arr_h, j + 1, r4_get32(arr_h, j))
+      j = j - 1
+    }
+    r4_set32(arr_h, j + 1, key)
+    i = i + 1
+  }
+  return 0
+}
+
+//@needs heap
+fn syl_push_us_as_ms(b: Int, us: Int) -> Int {
+  let ms = us / 1000
+  let frac = us % 1000
+  buf_push_i32(b, ms)
+  buf_push_byte(b, 46)
+  if frac < 100 { buf_push_byte(b, 48) }
+  if frac < 10 { buf_push_byte(b, 48) }
+  buf_push_i32(b, frac)
+  return buf_len(b)
+}
+
+//@needs heap
+fn syl_cmd_benchmark(args: Int) -> Int {
+  let mut frames = 600
+  let mut w = 640
+  let mut h = 640
+  let mut out_json = 0
+  let mut model_path = 0
+  let argc = vec_len(args)
+  let wh = r4_alloc(8)
+  let mut i = 1
+  while i < argc {
+    let a = vec_get(args, i)
+    if s_eq_lit(a, "--headless-benchmark") != 0 && i + 1 < argc {
+      let n = s_parse_uint_strict(vec_get(args, i + 1))
+      if n > 0 { frames = n }
+      i = i + 1
+    } else if s_eq_lit(a, "--size") != 0 && i + 1 < argc {
+      if s_parse_size_wh(vec_get(args, i + 1), wh) != 0 {
+        w = r4_get32(wh, 0)
+        h = r4_get32(wh, 1)
+      }
+      i = i + 1
+    } else if s_eq_lit(a, "--out-json") != 0 && i + 1 < argc {
+      out_json = vec_get(args, i + 1)
+      i = i + 1
+    } else if s_eq_lit(a, "--model") != 0 && i + 1 < argc {
+      model_path = vec_get(args, i + 1)
+      i = i + 1
+    }
+    i = i + 1
+  }
+  r4_free(wh)
+
+  let mut vr = 0
+  if model_path > 0 {
+    let canon = syl_path_canonical(model_path)
+    if canon > 0 {
+      vr = vrm_open_file(canon, 0, 0, FRAME_FULL, 1)
+      r4_free(canon)
+    }
+    if vr <= 0 {
+      eprintln_lit("sylphira: failed to load --model VRM file.")
+      return 1
+    }
+  } else {
+    vr = vrm_open_procedural(0, 0, FRAME_FULL)
+  }
+  let sid = r4_get32(vr, 0)
+  let one_f = syl_f32_parse("0.5")
+  let pose = r4_alloc(32)
+  r4_set32(pose, 0, ST_TALKING)
+  r4_set32(pose, 1, one_f)
+
+  // Warmup (10 frames)
+  i = 0
+  while i < 10 {
+    syl_vrm_step(sid, pose, 16)
+    syl_vrm_render(sid, 0, w, h, FRAME_FULL)
+    i = i + 1
+  }
+
+  let samples = r4_alloc(frames * 4)
+  let mut sum_us = 0
+  let mut over = 0
+  i = 0
+  while i < frames {
+    let t0 = syl_clock_us()
+    let yaw_s = if (i % 120) < 60 { "0.18" } else { "-0.18" }
+    let yb = syl_f32_parse(yaw_s)
+    r4_free(yaw_s)
+    r4_set32(pose, 4, yb)
+    syl_vrm_step(sid, pose, 16)
+    syl_vrm_render(sid, 0, w, h, FRAME_FULL)
+    let dt_us = u_elapsed_ms(t0, syl_clock_us())
+    r4_set32(samples, i, dt_us)
+    sum_us = sum_us + dt_us
+    if dt_us > 16700 { over = over + 1 }
+    i = i + 1
+  }
+  r4_free(pose)
+  syl_sort_i32(samples, frames)
+  let mean_us = sum_us / frames
+  let p50 = r4_get32(samples, (frames * 50) / 100)
+  let p95 = r4_get32(samples, u_min(frames - 1, (frames * 95) / 100))
+  let p99 = r4_get32(samples, u_min(frames - 1, (frames * 99) / 100))
+  let max_us = r4_get32(samples, frames - 1)
+  r4_free(samples)
+  let rss_kb = syl_rss_kb()
+  let fps_x10 = if mean_us > 0 { 10000000 / mean_us } else { 0 }
+
+  let b = buf_new()
+  bp_lit(b, "{\"adapter\":\"runelle-c11-mtoon-sw\",\"backend\":\"cpu\",\"width\":")
+  buf_push_i32(b, w)
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, h)
+  bp_lit(b, ",\"frames\":")
+  buf_push_i32(b, frames)
+  bp_lit(b, ",\"p50_ms\":"); syl_push_us_as_ms(b, p50)
+  bp_lit(b, ",\"p95_ms\":"); syl_push_us_as_ms(b, p95)
+  bp_lit(b, ",\"p99_ms\":"); syl_push_us_as_ms(b, p99)
+  bp_lit(b, ",\"max_ms\":"); syl_push_us_as_ms(b, max_us)
+  bp_lit(b, ",\"mean_ms\":"); syl_push_us_as_ms(b, mean_us)
+  bp_lit(b, ",\"fps\":"); buf_push_i32(b, fps_x10 / 10); buf_push_byte(b, 46); buf_push_i32(b, fps_x10 % 10)
+  bp_lit(b, ",\"over_16_7ms\":"); buf_push_i32(b, over)
+  bp_lit(b, ",\"over_16_7ms_pct\":"); buf_push_i32(b, (over * 100) / frames)
+  bp_lit(b, ",\"rss_kb\":"); buf_push_i32(b, rss_kb)
+  bp_lit(b, "}\n")
+  let json_s = buf_to_str(b)
+  buf_free(b)
+
+  if out_json > 0 {
+    if syl_file_write(out_json, json_s) != 0 {
+      r4_free(json_s)
+      vrm_free(vr)
+      eprintln_lit("sylphira: failed to write --out-json.")
+      return 1
+    }
+  } else {
+    syl_stdout_write(json_s)
+  }
+  r4_free(json_s)
+  vrm_free(vr)
+  return 0
+}
+
+//@needs heap
+fn syl_save_pose_png(sid: Int, dir_h: Int, name_lit: Int, pose_h: Int, dt_ms: Int, w: Int, h: Int) -> Int {
+  syl_vrm_step(sid, pose_h, dt_ms)
+  syl_vrm_render(sid, 0, w, h, FRAME_FULL)
+  let out_p = s_path_join(dir_h, name_lit)
+  r4_free(name_lit)
+  let rc = syl_vrm_save_png(sid, out_p)
+  r4_free(out_p)
+  return rc
+}
+
+//@needs heap
+fn syl_cmd_dump_sequence(args: Int) -> Int {
+  let mut dir_h = 0
+  let mut model_path = 0
+  let mut w = 320
+  let mut h = 320
+  let argc = vec_len(args)
+  let wh = r4_alloc(8)
+  let mut i = 1
+  while i < argc {
+    let a = vec_get(args, i)
+    if s_eq_lit(a, "--dump-sequence") != 0 && i + 1 < argc {
+      dir_h = vec_get(args, i + 1)
+      i = i + 1
+    } else if s_eq_lit(a, "--model") != 0 && i + 1 < argc {
+      model_path = vec_get(args, i + 1)
+      i = i + 1
+    } else if s_eq_lit(a, "--size") != 0 && i + 1 < argc {
+      if s_parse_size_wh(vec_get(args, i + 1), wh) != 0 {
+        w = r4_get32(wh, 0)
+        h = r4_get32(wh, 1)
+      }
+      i = i + 1
+    }
+    i = i + 1
+  }
+  r4_free(wh)
+  if dir_h <= 0 || syl_mkdir_p(dir_h) != 0 {
+    eprintln_lit("sylphira: invalid --dump-sequence directory.")
+    return 2
+  }
+  let mut vr = 0
+  if model_path > 0 {
+    let canon = syl_path_canonical(model_path)
+    if canon > 0 && s_ends_ci_lit(canon, ".vrm") != 0 {
+      vr = vrm_open_file(canon, 0, 0, FRAME_FULL, 1)
+    }
+    if canon > 0 { r4_free(canon) }
+  }
+  if vr <= 0 {
+    vr = vrm_open_procedural(0, 0, FRAME_FULL)
+  }
+  let sid = r4_get32(vr, 0)
+  let pose = r4_alloc(32)
+  let one = syl_f32_from_i32(1)
+  let zero = syl_f32_from_i32(0)
+  let yaw_turn = syl_f32_parse("0.42")
+  let smile = syl_f32_parse("0.45")
+  let open_big = syl_f32_parse("0.9")
+
+  let mut rc = 0
+  r4_set32(pose, 0, ST_IDLE)
+  rc = rc + syl_save_pose_png(sid, dir_h, "01_neutral.png", pose, 0, w, h)
+  rc = rc + syl_save_pose_png(sid, dir_h, "02_idle.png", pose, 200, w, h)
+  r4_set32(pose, 0, ST_EXCITED)
+  rc = rc + syl_save_pose_png(sid, dir_h, "03_excited.png", pose, 66, w, h)
+  r4_set32(pose, 0, ST_SAD)
+  rc = rc + syl_save_pose_png(sid, dir_h, "04_expression.png", pose, 66, w, h)
+  r4_set32(pose, 0, ST_DREAMING); r4_set32(pose, 3, one)
+  rc = rc + syl_save_pose_png(sid, dir_h, "05_blink.png", pose, 66, w, h)
+  r4_set32(pose, 0, ST_TALKING); r4_set32(pose, 3, zero); r4_set32(pose, 1, open_big); r4_set32(pose, 2, smile)
+  rc = rc + syl_save_pose_png(sid, dir_h, "06_lipsync.png", pose, 66, w, h)
+  r4_set32(pose, 4, yaw_turn)
+  rc = rc + syl_save_pose_png(sid, dir_h, "07_head_turn_physics.png", pose, 120, w, h)
+
+  r4_free(pose)
+  vrm_free(vr)
+  if rc != 0 {
+    eprintln_lit("sylphira: failed to write one or more sequence PNGs.")
+    return 1
+  }
+  return 0
+}
+
+//@needs heap, io
+fn main() -> Int {
+  let argc = io_argc()
+  if argc <= 1 {
+    return emb_serve()
+  }
+  let args = vec_new()
+  let mut i = 0
+  while i < argc {
+    vec_push(args, io_argv(i))
+    i = i + 1
+  }
+  let cmd = vec_get(args, 1)
+  let mut rc = 0
+  if s_eq_ci_lit(cmd, "--version") != 0 || s_eq_ci_lit(cmd, "version") != 0 {
+    println_lit("sylphira 1.1.0 (Runelle 1.1.0 native)")
+  } else if s_eq_ci_lit(cmd, "--help") != 0 || s_eq_ci_lit(cmd, "-h") != 0 || s_eq_ci_lit(cmd, "help") != 0 {
+    syl_print_help()
+  } else if s_eq_lit(cmd, "--headless-benchmark") != 0 {
+    rc = syl_cmd_benchmark(args)
+  } else if s_eq_lit(cmd, "--dump-sequence") != 0 {
+    rc = syl_cmd_dump_sequence(args)
+  } else {
+    eprintln_lit("sylphira: unknown argument. Run 'sylphira --help'.")
+    rc = 2
+  }
+  i = 0
+  while i < vec_len(args) {
+    r4_free(vec_get(args, i))
+    i = i + 1
+  }
+  vec_free(args)
+  return rc
+}

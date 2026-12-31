@@ -1,0 +1,427 @@
+// Sylphira Runelle 1.1.0: Exact Embed Protocol v1 Stdio Sidecar
+module embed
+
+const EMBED_VERSION: Int = 1
+const EMBED_MAX_DIM: Int = 640
+const EMBED_STEP_MS: Int = 33
+const EMBED_MAX_ELAPSED_MS: Int = 250
+
+const BACKEND_NONE: Int = 0
+const BACKEND_SPRITE: Int = 1
+const BACKEND_LIVE2D: Int = 2
+const BACKEND_VRM: Int = 3
+
+// Session handle (40 bytes = 10 i32):
+//   [0]=backend (1..3), [1]=obj_h (sprite/l2d/vrm), [2]=last_step_ms,
+//   [3]=state (0..11), [4]=lip_h (owned LipSync), [5]=pending (0|1),
+//   [6]=out_w, [7]=out_h, [8]=framing, [9]=greeted (not used here)
+
+//@needs heap
+fn emb_send_ok_hello() -> Int {
+  let hdr = "{\"version\":1,\"ok\":true,\"bytes\":0,\"formats\":[\"sprite\",\"live2d\",\"vrm\"]}"
+  let rc = syl_frame_write(hdr, 0)
+  r4_free(hdr)
+  return rc
+}
+
+//@needs heap
+fn emb_send_ok_empty(next_ms: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"version\":1,\"ok\":true,\"bytes\":0")
+  if next_ms > 0 {
+    bp_lit(b, ",\"nextFrameMs\":")
+    buf_push_i32(b, next_ms)
+  }
+  bp_lit(b, "}")
+  let hdr = buf_to_str(b)
+  buf_free(b)
+  let rc = syl_frame_write(hdr, 0)
+  r4_free(hdr)
+  return rc
+}
+
+//@needs heap
+fn emb_send_frame(w: Int, h: Int, pix_h: Int, next_ms: Int) -> Int {
+  let nbytes = r4_len(pix_h)
+  let b = buf_new()
+  bp_lit(b, "{\"version\":1,\"ok\":true,\"bytes\":")
+  buf_push_i32(b, nbytes)
+  bp_lit(b, ",\"width\":")
+  buf_push_i32(b, w)
+  bp_lit(b, ",\"height\":")
+  buf_push_i32(b, h)
+  if next_ms > 0 {
+    bp_lit(b, ",\"nextFrameMs\":")
+    buf_push_i32(b, next_ms)
+  }
+  bp_lit(b, "}")
+  let hdr = buf_to_str(b)
+  buf_free(b)
+  let rc = syl_frame_write(hdr, pix_h)
+  r4_free(hdr)
+  return rc
+}
+
+//@needs heap
+fn emb_send_err(code_lit: Int) -> Int {
+  let b = buf_new()
+  bp_lit(b, "{\"version\":1,\"ok\":false,\"bytes\":0,\"error\":")
+  jr_write_escaped_str(b, code_lit)
+  bp_lit(b, "}")
+  r4_free(code_lit)
+  let hdr = buf_to_str(b)
+  buf_free(b)
+  let rc = syl_frame_write(hdr, 0)
+  r4_free(hdr)
+  return rc
+}
+
+//@needs heap
+fn emb_session_free(sess: Int) -> Int {
+  if sess <= 0 { return 0 }
+  let bk = r4_get32(sess, 0)
+  let obj = r4_get32(sess, 1)
+  if obj > 0 {
+    if bk == BACKEND_SPRITE { sprite_free(obj) }
+    else if bk == BACKEND_LIVE2D { l2d_free(obj) }
+    else if bk == BACKEND_VRM { vrm_free(obj) }
+  }
+  let ls = r4_get32(sess, 4)
+  if ls > 0 { lipsync_free(ls) }
+  return r4_free(sess)
+}
+
+//@needs heap
+fn emb_session_next_due(sess: Int) -> Int {
+  let bk = r4_get32(sess, 0)
+  let obj = r4_get32(sess, 1)
+  if bk == BACKEND_SPRITE { return sprite_next_frame_due_ms(obj) }
+  if bk == BACKEND_LIVE2D { return EMBED_STEP_MS }
+  if bk == BACKEND_VRM { return EMBED_STEP_MS }
+  return 0
+}
+
+//@needs heap
+fn emb_session_next_delay(sess: Int, now_ms: Int) -> Int {
+  let elapsed = u_elapsed_ms(r4_get32(sess, 2), now_ms)
+  let cooldown = if elapsed < EMBED_STEP_MS { EMBED_STEP_MS - elapsed } else { 0 }
+  let model_due = emb_session_next_due(sess)
+  if r4_get32(sess, 5) != 0 {
+    return u_max(cooldown, 1)
+  }
+  if model_due <= 0 { return 0 }
+  let md = if elapsed < model_due { model_due - elapsed } else { 0 }
+  return u_max(u_max(md, cooldown), 1)
+}
+
+//@needs heap
+fn emb_session_reply(sess: Int, changed: Int) -> Int {
+  let next_ms = emb_session_next_delay(sess, syl_clock_ms())
+  if changed == 0 {
+    return emb_send_ok_empty(next_ms)
+  }
+  let bk = r4_get32(sess, 0)
+  let obj = r4_get32(sess, 1)
+  let w = r4_get32(sess, 6)
+  let h = r4_get32(sess, 7)
+  let mut pix = 0
+  if bk == BACKEND_SPRITE { pix = sprite_prepare_frame(obj) }
+  else if bk == BACKEND_LIVE2D { pix = l2d_prepare_frame(obj) }
+  else if bk == BACKEND_VRM { pix = vrm_prepare_frame(obj) }
+  if pix <= 0 || r4_len(pix) != w * h * 4 {
+    return emb_send_err("invalid_renderer_frame")
+  }
+  return emb_send_frame(w, h, pix, next_ms)
+}
+
+//@needs heap
+fn emb_handle_open(req: Int) -> Int {
+  let ver_n = jr_obj_get_lit(req, "version")
+  if ver_n <= 0 || jr_kind(ver_n) != JR_NUM || r4_get32(ver_n, 3) == 0 {
+    emb_send_err("invalid_request")
+    return 0
+  }
+  if r4_get32(ver_n, 2) != EMBED_VERSION {
+    emb_send_err("unsupported_version")
+    return 0
+  }
+  let fmt_s = jr_obj_get_str(req, "format")
+  let mp_s = jr_obj_get_str(req, "modelPath")
+  let w_n = jr_obj_get_lit(req, "width")
+  let h_n = jr_obj_get_lit(req, "height")
+  if fmt_s <= 0 || mp_s <= 0 || w_n <= 0 || h_n <= 0 ||
+     jr_kind(w_n) != JR_NUM || jr_kind(h_n) != JR_NUM ||
+     r4_get32(w_n, 3) == 0 || r4_get32(h_n, 3) == 0 {
+    emb_send_err("invalid_request")
+    return 0
+  }
+  let mut bk = BACKEND_NONE
+  if s_eq_lit(fmt_s, "sprite") != 0 { bk = BACKEND_SPRITE }
+  else if s_eq_lit(fmt_s, "live2d") != 0 { bk = BACKEND_LIVE2D }
+  else if s_eq_lit(fmt_s, "vrm") != 0 { bk = BACKEND_VRM }
+  else {
+    emb_send_err("invalid_request")
+    return 0
+  }
+
+  let mut framing = FRAME_FULL
+  let fr_n = jr_obj_get_lit(req, "framing")
+  if fr_n > 0 {
+    if jr_kind(fr_n) != JR_STR {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    let fv = framing_from_name(r4_get32(fr_n, 1))
+    if fv < 0 {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    framing = fv
+  }
+
+  let mut extreme_limits = 0
+  let ex_n = jr_obj_get_lit(req, "extremeLimits")
+  if ex_n > 0 {
+    if jr_kind(ex_n) != JR_BOOL {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    extreme_limits = r4_get32(ex_n, 1)
+  }
+
+  let mut req_core = 0
+  let core_n = jr_obj_get_lit(req, "cubismCorePath")
+  if core_n > 0 && jr_kind(core_n) != JR_NULL {
+    if jr_kind(core_n) != JR_STR {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    req_core = r4_get32(core_n, 1)
+  }
+
+  let w = r4_get32(w_n, 2)
+  let h = r4_get32(h_n, 2)
+  if w < 1 || w > EMBED_MAX_DIM || h < 1 || h > EMBED_MAX_DIM {
+    emb_send_err("invalid_dimensions")
+    return 0
+  }
+
+  let canon = syl_path_canonical(mp_s)
+  if canon <= 0 {
+    emb_send_err("invalid_model_path")
+    return 0
+  }
+
+  let err_box = r4_alloc(4)
+  r4_set32(err_box, 0, 0)
+  let mut obj = 0
+
+  if bk == BACKEND_SPRITE {
+    if req_core > 0 {
+      r4_free(err_box); r4_free(canon)
+      emb_send_err("unexpected_cubism_core")
+      return 0
+    }
+    obj = sprite_open(canon, w, h, framing, err_box)
+    r4_free(canon)
+    if obj <= 0 {
+      let ec = r4_get32(err_box, 0)
+      r4_free(err_box)
+      if ec == SPRITE_ERR_INVALID_PATH { emb_send_err("invalid_sprite_path") }
+      else if ec == SPRITE_ERR_PIXEL_BUDGET { emb_send_err("sprite_pixel_budget_exceeded") }
+      else { emb_send_err("sprite_open_failed") }
+      return 0
+    }
+  } else if bk == BACKEND_LIVE2D {
+    if syl_path_is_file(canon) == 0 || s_ends_ci_lit(canon, ".model3.json") == 0 {
+      r4_free(err_box); r4_free(canon)
+      emb_send_err("invalid_live2d_path")
+      return 0
+    }
+    obj = l2d_open(canon, req_core, w, h, framing, extreme_limits, err_box)
+    r4_free(canon)
+    if obj <= 0 {
+      let ec = r4_get32(err_box, 0)
+      r4_free(err_box)
+      if ec == L2D_ERR_CORE_UNCONFIGURED { emb_send_err("cubism_core_unconfigured") }
+      else if ec == L2D_ERR_CORE_INVALID { emb_send_err("invalid_cubism_core_configuration") }
+      else if ec == L2D_ERR_CORE_MISMATCH { emb_send_err("cubism_core_mismatch") }
+      else { emb_send_err("live2d_open_failed") }
+      return 0
+    }
+  } else if bk == BACKEND_VRM {
+    if req_core > 0 {
+      r4_free(err_box); r4_free(canon)
+      emb_send_err("unexpected_cubism_core")
+      return 0
+    }
+    if syl_path_is_file(canon) == 0 || s_ends_ci_lit(canon, ".vrm") == 0 {
+      r4_free(err_box); r4_free(canon)
+      emb_send_err("invalid_vrm_path")
+      return 0
+    }
+    obj = vrm_open_file(canon, w, h, framing, extreme_limits)
+    r4_free(canon)
+    if obj <= 0 {
+      r4_free(err_box)
+      emb_send_err("vrm_open_failed")
+      return 0
+    }
+  }
+  r4_free(err_box)
+
+  let sess = r4_alloc(40)
+  r4_set32(sess, 0, bk)
+  r4_set32(sess, 1, obj)
+  r4_set32(sess, 2, syl_clock_ms())
+  r4_set32(sess, 3, ST_IDLE)
+  r4_set32(sess, 4, lipsync_new())
+  r4_set32(sess, 5, 0)
+  r4_set32(sess, 6, w)
+  r4_set32(sess, 7, h)
+  r4_set32(sess, 8, framing)
+  r4_set32(sess, 9, 1)
+  emb_session_reply(sess, 1)
+  return sess
+}
+
+//@needs heap
+fn emb_handle_update(sess: Int, req: Int) -> Int {
+  let st_n = jr_obj_get_lit(req, "state")
+  let mut pending = r4_get32(sess, 5)
+  if st_n > 0 && jr_kind(st_n) != JR_NULL {
+    if jr_kind(st_n) != JR_STR {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    let parsed = state_from_name(r4_get32(st_n, 1))
+    if parsed < 0 {
+      emb_send_err("invalid_state")
+      return 0
+    }
+    if parsed != r4_get32(sess, 3) {
+      pending = 1
+      r4_set32(sess, 3, parsed)
+    }
+  }
+  let ls = r4_get32(sess, 4)
+  let mut open_b = lipsync_open_f32_bits(ls)
+  let mut form_b = lipsync_form_f32_bits(ls)
+  let on = jr_obj_get_lit(req, "open")
+  if on > 0 && jr_kind(on) != JR_NULL {
+    if jr_kind(on) != JR_NUM {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    open_b = jr_num_f32_bits(on, open_b)
+  }
+  let fn_node = jr_obj_get_lit(req, "form")
+  if fn_node > 0 && jr_kind(fn_node) != JR_NULL {
+    if jr_kind(fn_node) != JR_NUM {
+      emb_send_err("invalid_request")
+      return 0
+    }
+    form_b = jr_num_f32_bits(fn_node, form_b)
+  }
+  if lipsync_set_f32_bits(ls, open_b, form_b) != 0 {
+    pending = 1
+  }
+  r4_set32(sess, 5, pending)
+
+  let now = syl_clock_ms()
+  let elapsed = u_elapsed_ms(r4_get32(sess, 2), now)
+  let due = emb_session_next_due(sess)
+  if elapsed < EMBED_STEP_MS || (pending == 0 && due <= 0) {
+    return emb_session_reply(sess, 0)
+  }
+  r4_set32(sess, 2, now)
+  r4_set32(sess, 5, 0)
+  let dt = u_min(elapsed, EMBED_MAX_ELAPSED_MS)
+  let bk = r4_get32(sess, 0)
+  let obj = r4_get32(sess, 1)
+  let st = r4_get32(sess, 3)
+  let mut changed = 0
+  if bk == BACKEND_SPRITE {
+    if sprite_set_state(obj, st) != 0 { changed = 1 }
+    if sprite_set_lip_sync(obj, lipsync_open_q16(ls)) != 0 { changed = 1 }
+    if sprite_advance(obj, dt) != 0 { changed = 1 }
+  } else if bk == BACKEND_LIVE2D {
+    r4_set32(obj, 1, st)
+    r4_set32(obj, 2, lipsync_open_f32_bits(ls))
+    r4_set32(obj, 3, lipsync_form_f32_bits(ls))
+    changed = l2d_advance(obj, dt)
+  } else if bk == BACKEND_VRM {
+    r4_set32(obj, 1, st)
+    r4_set32(obj, 2, lipsync_open_f32_bits(ls))
+    r4_set32(obj, 3, lipsync_form_f32_bits(ls))
+    changed = vrm_step(obj, dt)
+  }
+  return emb_session_reply(sess, changed)
+}
+
+// Runs Embed Protocol v1 stdio loop. Returns 0 on clean EOF/close, 1 on invalid/truncated packet.
+//@needs heap
+fn emb_serve() -> Int {
+  let mut greeted = 0
+  let mut sess = 0
+  while 1 == 1 {
+    let pkt = syl_frame_read()
+    if pkt == 0 {
+      // Clean EOF
+      if sess > 0 { emb_session_free(sess) }
+      return 0
+    }
+    if pkt < 0 {
+      // Invalid packet length or truncated stream
+      if sess > 0 { emb_session_free(sess) }
+      return 1
+    }
+    let req = jr_parse(pkt)
+    r4_free(pkt)
+    if jr_is_err(req) != 0 || jr_kind(req) != JR_OBJ {
+      jr_free(req)
+      emb_send_err("invalid_request")
+    } else {
+      let t_s = jr_obj_get_str(req, "type")
+      if t_s <= 0 {
+        emb_send_err("invalid_request")
+      } else if s_eq_lit(t_s, "hello") != 0 {
+        let vn = jr_obj_get_lit(req, "version")
+        if vn <= 0 || jr_kind(vn) != JR_NUM || r4_get32(vn, 3) == 0 {
+          emb_send_err("invalid_request")
+        } else if greeted != 0 {
+          emb_send_err("already_greeted")
+        } else if r4_get32(vn, 2) != EMBED_VERSION {
+          emb_send_err("unsupported_version")
+        } else {
+          greeted = 1
+          emb_send_ok_hello()
+        }
+      } else if greeted == 0 {
+        emb_send_err("hello_required")
+      } else if s_eq_lit(t_s, "open") != 0 {
+        if sess > 0 {
+          emb_send_err("already_open")
+        } else {
+          sess = emb_handle_open(req)
+        }
+      } else if s_eq_lit(t_s, "update") != 0 {
+        if sess <= 0 {
+          emb_send_err("not_open")
+        } else {
+          emb_handle_update(sess, req)
+        }
+      } else if s_eq_lit(t_s, "close") != 0 {
+        jr_free(req)
+        emb_send_ok_empty(0)
+        if sess > 0 { emb_session_free(sess) }
+        return 0
+      } else {
+        emb_send_err("invalid_request")
+      }
+      jr_free(req)
+    }
+  }
+  if sess > 0 { emb_session_free(sess) }
+  return 0
+}

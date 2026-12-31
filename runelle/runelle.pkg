@@ -1,0 +1,17 @@
+# Sylphira Avatar Renderer & Embed Protocol v1 Sidecar (Runelle 1.1.0)
+name = sylphira
+version = 1.1.0
+edition = 2026
+min_runelle = 1.1.0
+entry = src/main.runelle
+lib src/util.runelle
+lib src/json_raw.runelle
+lib src/lipsync.runelle
+lib src/avatar.runelle
+lib src/springbone.runelle
+lib src/mtoon.runelle
+lib src/vrm.runelle
+lib src/live2d.runelle
+lib src/tracking.runelle
+lib src/embed.runelle
+test tests/unit_test.runelle

@@ -1,0 +1,409 @@
+// Sylphira Runelle 1.1.0: Core Utilities, C11 Host Bridge FFI & String/Byte Helpers
+module util
+
+extern fn r4_alloc(bytes: Int) -> Int
+extern fn r4_realloc(h: Int, new_bytes: Int) -> Int
+extern fn r4_free(h: Int) -> Int
+extern fn r4_len(h: Int) -> Int
+extern fn r4_get8(h: Int, idx: Int) -> Int
+extern fn r4_set8(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_get32(h: Int, idx: Int) -> Int
+extern fn r4_set32(h: Int, idx: Int, v: Int) -> Int
+extern fn r4_copy(dst: Int, dst_off: Int, src: Int, src_off: Int, n: Int) -> Int
+extern fn r4_print_h(h: Int) -> Int
+extern fn r4_eprint_h(h: Int) -> Int
+extern fn r4_write(b: Int) -> Int
+
+// --- C11 Host Bridge (sylphira_host_bridge.c) ---
+extern fn syl_live_allocs() -> Int
+extern fn syl_clock_us() -> Int
+extern fn syl_clock_ms() -> Int
+extern fn syl_sleep_ms(ms: Int) -> Int
+extern fn syl_frame_read() -> Int
+extern fn syl_frame_write(hdr_h: Int, pix_h: Int) -> Int
+extern fn syl_stdout_write(data_h: Int) -> Int
+extern fn syl_stderr_write(data_h: Int) -> Int
+extern fn syl_env_get(name_h: Int) -> Int
+extern fn syl_path_is_abs_local(path_h: Int) -> Int
+extern fn syl_path_canonical(path_h: Int) -> Int
+extern fn syl_path_is_file(path_h: Int) -> Int
+extern fn syl_path_is_dir(path_h: Int) -> Int
+extern fn syl_path_exists(path_h: Int) -> Int
+extern fn syl_mkdir_p(path_h: Int) -> Int
+extern fn syl_file_read_max(path_h: Int, max_bytes: Int) -> Int
+extern fn syl_file_write(path_h: Int, data_h: Int) -> Int
+extern fn syl_rss_kb() -> Int
+extern fn syl_udp_bind(port: Int) -> Int
+extern fn syl_udp_recv(sock: Int, max_bytes: Int) -> Int
+extern fn syl_udp_close(sock: Int) -> Int
+extern fn syl_f32_parse(str_h: Int) -> Int
+extern fn syl_f32_from_i32(n: Int) -> Int
+extern fn syl_f32_to_i32_scaled(bits: Int, scale: Int) -> Int
+extern fn syl_f32_clamp(bits: Int, lo_b: Int, hi_b: Int) -> Int
+extern fn syl_f32_sin(bits: Int) -> Int
+extern fn syl_f32_cos(bits: Int) -> Int
+extern fn syl_f32_sqrt(bits: Int) -> Int
+extern fn syl_mat4_mul_h(a_h: Int, b_h: Int, out_h: Int) -> Int
+extern fn syl_quat_from_euler_h(yaw_b: Int, pitch_b: Int, roll_b: Int, out_h: Int) -> Int
+extern fn syl_verlet_step_h(state_h: Int, head_h: Int, grav_h: Int, dt_b: Int, stiff_b: Int, drag_b: Int) -> Int
+extern fn syl_png_peek_size(path_h: Int, out_wh_h: Int) -> Int
+extern fn syl_png_decode_bgra(path_h: Int, out_wh_h: Int) -> Int
+extern fn syl_png_encode_bgra(bgra_h: Int, w: Int, h: Int) -> Int
+extern fn syl_sprite_blit_framed(src_h: Int, sw: Int, sh: Int, dst_h: Int, dw: Int, dh: Int, framing: Int) -> Int
+extern fn syl_vrm_scene_new(vrm0_flip_z: Int, cap_verts: Int, cap_tris: Int, cap_nodes: Int) -> Int
+extern fn syl_vrm_free(sid: Int) -> Int
+extern fn syl_vrm_add_mesh_from_bin(sid: Int, bin_h: Int, spec_h: Int, mat_idx: Int) -> Int
+extern fn syl_vrm_add_morph_from_bin(sid: Int, bin_h: Int, prim_idx: Int, morph_idx: Int, byte_off: Int, vcount: Int) -> Int
+extern fn syl_vrm_set_node(sid: Int, idx: Int, parent: Int, role: Int, data_h: Int) -> Int
+extern fn syl_vrm_set_mat(sid: Int, mat_idx: Int, data_h: Int, tex_idx: Int, alpha_cutoff_b: Int) -> Int
+extern fn syl_vrm_set_expr_bind(sid: Int, expr_slot: Int, prim_idx: Int, morph_idx: Int, weight_b: Int, flags: Int) -> Int
+extern fn syl_vrm_add_spring(sid: Int, node_idx: Int, stiff_b: Int, drag_b: Int, grav_b: Int, radius_b: Int, group: Int) -> Int
+extern fn syl_vrm_add_collider(sid: Int, node_idx: Int, group: Int, ox_b: Int, oy_b: Int, oz_b: Int, radius_b: Int) -> Int
+extern fn syl_vrm_build_procedural(sid: Int) -> Int
+extern fn syl_vrm_step(sid: Int, pose_h: Int, dt_ms: Int) -> Int
+extern fn syl_vrm_render(sid: Int, out_bgra_h: Int, w: Int, h: Int, framing: Int) -> Int
+extern fn syl_vrm_save_png(sid: Int, path_h: Int) -> Int
+extern fn syl_l2d_scene_new() -> Int
+extern fn syl_l2d_free(lid: Int) -> Int
+extern fn syl_l2d_add_layer_png(lid: Int, path_h: Int) -> Int
+extern fn syl_l2d_render(lid: Int, out_bgra_h: Int, w: Int, h: Int, framing: Int, pose_h: Int) -> Int
+
+// --- Pure Integer / Bitwise / Byte Reading Helpers ---
+
+//@pure
+fn u_min(a: Int, b: Int) -> Int {
+  if a < b { return a }
+  return b
+}
+
+//@pure
+fn u_max(a: Int, b: Int) -> Int {
+  if a > b { return a }
+  return b
+}
+
+//@pure
+fn u_clamp(v: Int, lo: Int, hi: Int) -> Int {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+//@pure
+fn u_abs(v: Int) -> Int {
+  if v < 0 {
+    if v == -2147483647 - 1 { return 2147483647 }
+    return -v
+  }
+  return v
+}
+
+//@pure
+fn u_elapsed_ms(start_ms: Int, now_ms: Int) -> Int {
+  return (now_ms - start_ms) & 0x7fffffff
+}
+
+//@needs heap
+fn u_read_u16_le(h: Int, off: Int) -> Int {
+  if h <= 0 || off < 0 || off + 2 > r4_len(h) { return 0 }
+  return (r4_get8(h, off) & 255) | ((r4_get8(h, off + 1) & 255) << 8)
+}
+
+//@needs heap
+fn u_read_u32_le(h: Int, off: Int) -> Int {
+  if h <= 0 || off < 0 || off + 4 > r4_len(h) { return 0 }
+  let b0 = r4_get8(h, off) & 255
+  let b1 = r4_get8(h, off + 1) & 255
+  let b2 = r4_get8(h, off + 2) & 255
+  let b3 = r4_get8(h, off + 3) & 255
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+//@needs heap
+fn u_read_u32_be(h: Int, off: Int) -> Int {
+  if h <= 0 || off < 0 || off + 4 > r4_len(h) { return 0 }
+  let b0 = r4_get8(h, off) & 255
+  let b1 = r4_get8(h, off + 1) & 255
+  let b2 = r4_get8(h, off + 2) & 255
+  let b3 = r4_get8(h, off + 3) & 255
+  return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+//@needs heap
+fn u_read_f32_be_bits(h: Int, off: Int) -> Int {
+  return u_read_u32_be(h, off)
+}
+
+//@pure
+fn u_hex_val(c: Int) -> Int {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  return -1
+}
+
+// --- Buffer & Stdout/Stderr Literal Helpers ---
+
+//@needs heap
+fn bp_lit(b: Int, lit: Int) -> Int {
+  let n = buf_push_str(b, lit)
+  r4_free(lit)
+  return n
+}
+
+//@needs heap
+fn bp_owned(b: Int, s: Int) -> Int {
+  if s <= 0 { return buf_len(b) }
+  let n = buf_push_str(b, s)
+  r4_free(s)
+  return n
+}
+
+//@needs heap
+fn println_lit(lit: Int) -> Int {
+  let n = r4_print_h(lit)
+  r4_write(10)
+  r4_free(lit)
+  return n + 1
+}
+
+//@needs heap
+fn eprintln_lit(lit: Int) -> Int {
+  let n = syl_stderr_write(lit)
+  r4_free(lit)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  syl_stderr_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+//@needs heap
+fn eprintln_s(s: Int) -> Int {
+  let n = syl_stderr_write(s)
+  let nl = r4_alloc(1)
+  r4_set8(nl, 0, 10)
+  syl_stderr_write(nl)
+  r4_free(nl)
+  return n + 1
+}
+
+// --- String Helpers ---
+
+//@pure
+fn s_ascii_lower_byte(c: Int) -> Int {
+  if c >= 65 && c <= 90 { return c + 32 }
+  return c
+}
+
+//@pure
+fn s_is_ws_byte(c: Int) -> Int {
+  if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn s_empty() -> Int {
+  return r4_alloc(0)
+}
+
+//@needs heap
+fn s_clone(s: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  return str_from_lit(s)
+}
+
+//@needs heap
+fn s_slice(s: Int, lo: Int, hi: Int) -> Int {
+  if s <= 0 { return r4_alloc(0) }
+  let n = r4_len(s)
+  let a = u_clamp(lo, 0, n)
+  let b = u_clamp(hi, a, n)
+  return str_slice(s, a, b)
+}
+
+//@needs heap
+fn s_eq_lit(s: Int, lit: Int) -> Int {
+  let r = if s > 0 { str_eq(s, lit) } else { 0 }
+  r4_free(lit)
+  return r
+}
+
+//@needs heap
+fn s_eq_ci(a: Int, b: Int) -> Int {
+  if a <= 0 || b <= 0 { return 0 }
+  let na = r4_len(a)
+  let nb = r4_len(b)
+  if na != nb { return 0 }
+  let mut i = 0
+  while i < na {
+    if s_ascii_lower_byte(r4_get8(a, i)) != s_ascii_lower_byte(r4_get8(b, i)) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_eq_ci_lit(s: Int, lit: Int) -> Int {
+  let r = s_eq_ci(s, lit)
+  r4_free(lit)
+  return r
+}
+
+//@needs heap
+fn s_starts_lit(s: Int, lit: Int) -> Int {
+  if s <= 0 {
+    r4_free(lit)
+    return 0
+  }
+  let ns = r4_len(s)
+  let np = r4_len(lit)
+  if np > ns {
+    r4_free(lit)
+    return 0
+  }
+  let mut i = 0
+  while i < np {
+    if r4_get8(s, i) != r4_get8(lit, i) {
+      r4_free(lit)
+      return 0
+    }
+    i = i + 1
+  }
+  r4_free(lit)
+  return 1
+}
+
+//@needs heap
+fn s_ends_ci(s: Int, sfx: Int) -> Int {
+  if s <= 0 || sfx <= 0 { return 0 }
+  let ns = r4_len(s)
+  let nf = r4_len(sfx)
+  if nf > ns { return 0 }
+  let off = ns - nf
+  let mut i = 0
+  while i < nf {
+    if s_ascii_lower_byte(r4_get8(s, off + i)) != s_ascii_lower_byte(r4_get8(sfx, i)) { return 0 }
+    i = i + 1
+  }
+  return 1
+}
+
+//@needs heap
+fn s_ends_ci_lit(s: Int, lit: Int) -> Int {
+  let r = s_ends_ci(s, lit)
+  r4_free(lit)
+  return r
+}
+
+//@needs heap
+fn s_last_sep(path_h: Int) -> Int {
+  if path_h <= 0 { return -1 }
+  let mut i = r4_len(path_h) - 1
+  while i >= 0 {
+    let ch = r4_get8(path_h, i)
+    if ch == 47 || ch == 92 { return i }
+    i = i - 1
+  }
+  return -1
+}
+
+//@needs heap
+fn s_basename(path_h: Int) -> Int {
+  let idx = s_last_sep(path_h)
+  if idx < 0 { return s_clone(path_h) }
+  return s_slice(path_h, idx + 1, r4_len(path_h))
+}
+
+//@needs heap
+fn s_dirname(path_h: Int) -> Int {
+  let idx = s_last_sep(path_h)
+  if idx < 0 { return "." }
+  if idx == 0 { return "/" }
+  return s_slice(path_h, 0, idx)
+}
+
+//@needs heap
+fn s_path_join(dir_h: Int, rel_h: Int) -> Int {
+  if dir_h <= 0 || r4_len(dir_h) == 0 { return s_clone(rel_h) }
+  if rel_h <= 0 || r4_len(rel_h) == 0 { return s_clone(dir_h) }
+  if syl_path_is_abs_local(rel_h) != 0 { return s_clone(rel_h) }
+  let b = buf_new()
+  buf_push_str(b, dir_h)
+  let last = r4_get8(dir_h, r4_len(dir_h) - 1)
+  if last != 47 && last != 92 { buf_push_byte(b, 47) }
+  buf_push_str(b, rel_h)
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn s_path_join_lit(dir_h: Int, name_lit: Int) -> Int {
+  let out = s_path_join(dir_h, name_lit)
+  r4_free(name_lit)
+  return out
+}
+
+//@needs heap
+fn s_parse_uint_strict(s: Int) -> Int {
+  if s <= 0 { return -1 }
+  let n = r4_len(s)
+  if n == 0 { return -1 }
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c < 48 || c > 57 { return -1 }
+    let d = c - 48
+    if acc > (2147483647 - d) / 10 { return -1 }
+    acc = acc * 10 + d
+    i = i + 1
+  }
+  return acc
+}
+
+//@needs heap
+fn s_parse_size_wh(s: Int, out_wh_h: Int) -> Int {
+  if s <= 0 || out_wh_h <= 0 { return 0 }
+  let n = r4_len(s)
+  let mut sep = -1
+  let mut i = 0
+  while i < n {
+    let c = r4_get8(s, i)
+    if c == 120 || c == 88 {
+      sep = i
+      i = n
+    }
+    i = i + 1
+  }
+  if sep <= 0 || sep + 1 >= n { return 0 }
+  let ws = s_slice(s, 0, sep)
+  let hs = s_slice(s, sep + 1, n)
+  let w = s_parse_uint_strict(ws)
+  let h = s_parse_uint_strict(hs)
+  r4_free(ws)
+  r4_free(hs)
+  if w <= 0 || h <= 0 || w > 4096 || h > 4096 { return 0 }
+  r4_set32(out_wh_h, 0, w)
+  r4_set32(out_wh_h, 1, h)
+  return 1
+}
+
+//@needs heap
+fn s_push_f32_milli(b: Int, val_bits: Int) -> Int {
+  let milli = syl_f32_to_i32_scaled(val_bits, 1000)
+  let mut m = milli
+  if m < 0 {
+    buf_push_byte(b, 45)
+    m = -m
+  }
+  let whole = m / 1000
+  let frac = m - whole * 1000
+  buf_push_i32(b, whole)
+  buf_push_byte(b, 46)
+  if frac < 100 { buf_push_byte(b, 48) }
+  if frac < 10 { buf_push_byte(b, 48) }
+  buf_push_i32(b, frac)
+  return buf_len(b)
+}

@@ -1,0 +1,178 @@
+// Sylphira Runelle 1.1.0: VMC/OSC, iFacialMocap UDP & JSON UDP Tracking Parsers
+module tracking
+
+// Normalized TrackingFrame handle (36 bytes = 9 i32, values in milli-units or f32 bits):
+//   [0]=head_yaw_mdeg, [1]=head_pitch_mdeg, [2]=head_roll_mdeg,
+//   [3]=gaze_x_q16, [4]=gaze_y_q16,
+//   [5]=eye_l_q16, [6]=eye_r_q16,
+//   [7]=mouth_open_q16, [8]=mouth_form_q16
+
+//@needs heap
+fn trk_frame_new() -> Int {
+  let f = r4_alloc(36)
+  r4_set32(f, 5, 65536) // eye_l = 1.0
+  r4_set32(f, 6, 65536) // eye_r = 1.0
+  return f
+}
+
+//@needs heap
+fn trk_frame_free(f: Int) -> Int {
+  if f <= 0 { return 0 }
+  return r4_free(f)
+}
+
+//@needs heap
+fn trk_osc_read_padded_str(pkt: Int, pos: Int, n: Int, next_pos_box: Int) -> Int {
+  if pos < 0 || pos >= n { return 0 }
+  let mut end = pos
+  while end < n && r4_get8(pkt, end) != 0 { end = end + 1 }
+  if end >= n { return 0 }
+  let s = r4_alloc(end - pos)
+  r4_copy(s, 0, pkt, pos, end - pos)
+  let padded = ((end - pos + 4) / 4) * 4
+  if pos + padded > n {
+    r4_free(s)
+    return 0
+  }
+  r4_set32(next_pos_box, 0, pos + padded)
+  return s
+}
+
+// Parses a single OSC message or "#bundle" packet (VMC subset).
+// Returns 1 on valid parse, 0 on malformed packet.
+//@needs heap
+fn trk_parse_osc(pkt: Int, out_frame: Int) -> Int {
+  if pkt <= 0 || out_frame <= 0 { return 0 }
+  let n = r4_len(pkt)
+  if n < 8 || n > 65536 { return 0 }
+  let nb = r4_alloc(4)
+  let addr = trk_osc_read_padded_str(pkt, 0, n, nb)
+  if addr <= 0 { r4_free(nb); return 0 }
+  if s_eq_lit(addr, "#bundle") != 0 {
+    let mut pos = r4_get32(nb, 0) + 8 // skip 64-bit timetag
+    let mut ok = 0
+    while pos + 4 <= n {
+      let elen = u_read_u32_be(pkt, pos)
+      pos = pos + 4
+      if elen <= 0 || pos + elen > n {
+        r4_free(addr); r4_free(nb); return ok
+      }
+      let sub = r4_alloc(elen)
+      r4_copy(sub, 0, pkt, pos, elen)
+      if trk_parse_osc(sub, out_frame) != 0 { ok = 1 }
+      r4_free(sub)
+      pos = pos + elen
+    }
+    r4_free(addr); r4_free(nb)
+    return ok
+  }
+  let tags = trk_osc_read_padded_str(pkt, r4_get32(nb, 0), n, nb)
+  if tags <= 0 || r4_len(tags) == 0 || r4_get8(tags, 0) != 44 {
+    if tags > 0 { r4_free(tags) }
+    r4_free(addr); r4_free(nb)
+    return 0
+  }
+  let mut aoff = r4_get32(nb, 0)
+  // Recognize /VMC/Ext/Blend/Val (s, f)
+  if s_eq_lit(addr, "/VMC/Ext/Blend/Val") != 0 && r4_len(tags) >= 3 && r4_get8(tags, 1) == 115 && r4_get8(tags, 2) == 102 {
+    let bname = trk_osc_read_padded_str(pkt, aoff, n, nb)
+    aoff = r4_get32(nb, 0)
+    if bname > 0 && aoff + 4 <= n {
+      let fb = u_read_f32_be_bits(pkt, aoff)
+      let fq = u_clamp(syl_f32_to_i32_scaled(fb, 65536), 0, 65536)
+      if s_eq_ci_lit(bname, "A") != 0 || s_eq_ci_lit(bname, "aa") != 0 {
+        r4_set32(out_frame, 7, fq)
+      } else if s_eq_ci_lit(bname, "Blink") != 0 {
+        r4_set32(out_frame, 5, 65536 - fq)
+        r4_set32(out_frame, 6, 65536 - fq)
+      }
+    }
+    if bname > 0 { r4_free(bname) }
+  } else if s_eq_lit(addr, "/VMC/Ext/Head") != 0 && r4_len(tags) >= 4 && r4_get8(tags, 1) == 102 && r4_get8(tags, 2) == 102 && r4_get8(tags, 3) == 102 {
+    if aoff + 12 <= n {
+      r4_set32(out_frame, 0, u_clamp(syl_f32_to_i32_scaled(u_read_f32_be_bits(pkt, aoff), 1000), -90000, 90000))
+      r4_set32(out_frame, 1, u_clamp(syl_f32_to_i32_scaled(u_read_f32_be_bits(pkt, aoff + 4), 1000), -90000, 90000))
+      r4_set32(out_frame, 2, u_clamp(syl_f32_to_i32_scaled(u_read_f32_be_bits(pkt, aoff + 8), 1000), -90000, 90000))
+    }
+  }
+  r4_free(tags)
+  r4_free(addr)
+  r4_free(nb)
+  return 1
+}
+
+// Parses iFacialMocap UDP text payload ("jawOpen-50|eyeBlinkLeft-25|=head#1,2,3,0,0,0")
+//@needs heap
+fn trk_parse_ifacial(pkt: Int, out_frame: Int) -> Int {
+  if pkt <= 0 || out_frame <= 0 { return 0 }
+  let n = r4_len(pkt)
+  if n == 0 || n > 65536 { return 0 }
+  let mut pos = 0
+  let mut matched = 0
+  while pos < n {
+    let mut end = pos
+    while end < n && r4_get8(pkt, end) != 124 { end = end + 1 }
+    if end > pos {
+      let seg = s_slice(pkt, pos, end)
+      let slen = r4_len(seg)
+      let mut dash = -1
+      let mut i = 0
+      while i < slen {
+        if r4_get8(seg, i) == 45 || r4_get8(seg, i) == 38 {
+          dash = i
+          i = slen
+        }
+        i = i + 1
+      }
+      if dash > 0 && dash + 1 < slen {
+        let key = s_slice(seg, 0, dash)
+        let val_s = s_slice(seg, dash + 1, slen)
+        let v_pct = s_parse_uint_strict(val_s)
+        if v_pct >= 0 {
+          let q = u_clamp((v_pct * 65536) / 100, 0, 65536)
+          if s_eq_ci_lit(key, "jawOpen") != 0 { r4_set32(out_frame, 7, q); matched = 1 }
+          else if s_eq_ci_lit(key, "eyeBlinkLeft") != 0 || s_eq_ci_lit(key, "eyeBlink_L") != 0 { r4_set32(out_frame, 5, 65536 - q); matched = 1 }
+          else if s_eq_ci_lit(key, "eyeBlinkRight") != 0 || s_eq_ci_lit(key, "eyeBlink_R") != 0 { r4_set32(out_frame, 6, 65536 - q); matched = 1 }
+        }
+        r4_free(key)
+        r4_free(val_s)
+      }
+      r4_free(seg)
+    }
+    pos = end + 1
+  }
+  return matched
+}
+
+// Parses JSON UDP tracking payload (camelCase / snake_case subset)
+//@needs heap
+fn trk_parse_json(pkt: Int, out_frame: Int) -> Int {
+  if pkt <= 0 || out_frame <= 0 { return 0 }
+  let doc = jr_parse(pkt)
+  if jr_is_err(doc) != 0 || jr_kind(doc) != JR_OBJ {
+    jr_free(doc)
+    return 0
+  }
+  let zero = syl_f32_from_i32(0)
+  let one = syl_f32_from_i32(1)
+  let n_yaw = jr_obj_get_ci_lit(doc, "headYaw")
+  if n_yaw > 0 { r4_set32(out_frame, 0, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_yaw, zero), 1000), -90000, 90000)) }
+  let n_pitch = jr_obj_get_ci_lit(doc, "headPitch")
+  if n_pitch > 0 { r4_set32(out_frame, 1, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_pitch, zero), 1000), -90000, 90000)) }
+  let n_roll = jr_obj_get_ci_lit(doc, "headRoll")
+  if n_roll > 0 { r4_set32(out_frame, 2, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_roll, zero), 1000), -90000, 90000)) }
+  let n_gx = jr_obj_get_ci_lit(doc, "gazeX")
+  if n_gx > 0 { r4_set32(out_frame, 3, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_gx, zero), 65536), -65536, 65536)) }
+  let n_gy = jr_obj_get_ci_lit(doc, "gazeY")
+  if n_gy > 0 { r4_set32(out_frame, 4, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_gy, zero), 65536), -65536, 65536)) }
+  let n_el = jr_obj_get_ci_lit(doc, "eyeLeftOpen")
+  if n_el > 0 { r4_set32(out_frame, 5, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_el, one), 65536), 0, 65536)) }
+  let n_er = jr_obj_get_ci_lit(doc, "eyeRightOpen")
+  if n_er > 0 { r4_set32(out_frame, 6, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_er, one), 65536), 0, 65536)) }
+  let n_mo = jr_obj_get_ci_lit(doc, "mouthOpen")
+  if n_mo > 0 { r4_set32(out_frame, 7, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_mo, zero), 65536), 0, 65536)) }
+  let n_mf = jr_obj_get_ci_lit(doc, "mouthForm")
+  if n_mf > 0 { r4_set32(out_frame, 8, u_clamp(syl_f32_to_i32_scaled(jr_num_f32_bits(n_mf, zero), 65536), -65536, 65536)) }
+  jr_free(doc)
+  return 1
+}

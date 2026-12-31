@@ -1,0 +1,450 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import zlib from "node:zlib";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+const BIN = path.join(ROOT, "target", "sylphira");
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const tb = Buffer.from(type, "ascii");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([tb, data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([len, tb, data, crc]);
+}
+
+function writeRgbaPng(filePath, w, h, rgbaBuf) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const raw = Buffer.alloc(h * (1 + w * 4));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 4)] = 0;
+    rgbaBuf.copy(raw, y * (1 + w * 4) + 1, y * w * 4, (y + 1) * w * 4);
+  }
+  const idat = zlib.deflateSync(raw);
+  fs.writeFileSync(
+    filePath,
+    Buffer.concat([sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0))])
+  );
+}
+
+function makeSolidPng(filePath, r, g, b, a) {
+  const buf = Buffer.from([r, g, b, a, 0, 0, 0, 0]);
+  writeRgbaPng(filePath, 2, 1, buf);
+}
+
+function makeBandedPng(filePath, w, h) {
+  const buf = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const c = y < Math.floor(h / 3) ? [255, 0, 0, 255] : y < Math.floor((h * 2) / 3) ? [0, 255, 0, 255] : [0, 0, 255, 255];
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      buf[o] = c[0]; buf[o + 1] = c[1]; buf[o + 2] = c[2]; buf[o + 3] = c[3];
+    }
+  }
+  writeRgbaPng(filePath, w, h, buf);
+}
+
+// Builds a real binary GLB VRM 1.0 bust/torso avatar with MToon materials, SpringBone, and morph target.
+function makeVrmFixture(filePath) {
+  const verts = [];
+  const norms = [];
+  const idx = [];
+  function pushQuad(x0, y0, z0, x1, y1, z1, r) {
+    const base = verts.length / 3;
+    const pts = [
+      [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+      [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ];
+    for (const p of pts) {
+      verts.push(p[0], p[1], p[2]);
+      norms.push(0, 0, r);
+    }
+    const faces = [
+      [4, 5, 6], [4, 6, 7], // front
+      [1, 0, 3], [1, 3, 2], // back
+      [3, 7, 6], [3, 6, 2], // top
+      [0, 1, 5], [0, 5, 4], // bottom
+      [5, 1, 2], [5, 2, 6], // right
+      [0, 4, 7], [0, 7, 3], // left
+    ];
+    for (const f of faces) idx.push(base + f[0], base + f[1], base + f[2]);
+  }
+  // Torso + neck + head + hair side strand
+  pushQuad(-0.22, 0.70, -0.10, 0.22, 1.22, 0.10, 1);
+  pushQuad(-0.06, 1.20, -0.06, 0.06, 1.32, 0.06, 1);
+  pushQuad(-0.15, 1.30, -0.13, 0.15, 1.60, 0.13, 1);
+  pushQuad(0.14, 1.22, -0.05, 0.20, 1.56, 0.05, 1);
+  pushQuad(-0.20, 1.22, -0.05, -0.14, 1.56, 0.05, 1);
+
+  const vcount = verts.length / 3;
+  const posBuf = Buffer.alloc(vcount * 12);
+  const normBuf = Buffer.alloc(vcount * 12);
+  const morphBuf = Buffer.alloc(vcount * 12);
+  for (let i = 0; i < verts.length; i++) {
+    posBuf.writeFloatLE(verts[i], i * 4);
+    normBuf.writeFloatLE(norms[i], i * 4);
+    morphBuf.writeFloatLE(i % 3 === 1 && verts[i] > 1.3 ? 0.04 : 0.0, i * 4);
+  }
+  const idxBuf = Buffer.alloc(idx.length * 2);
+  for (let i = 0; i < idx.length; i++) idxBuf.writeUInt16LE(idx[i], i * 2);
+  let bin = Buffer.concat([posBuf, normBuf, morphBuf, idxBuf]);
+  if (bin.length % 4 !== 0) bin = Buffer.concat([bin, Buffer.alloc(4 - (bin.length % 4))]);
+
+  const jsonObj = {
+    asset: { version: "2.0" },
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: posBuf.length },
+      { buffer: 0, byteOffset: posBuf.length, byteLength: normBuf.length },
+      { buffer: 0, byteOffset: posBuf.length + normBuf.length, byteLength: morphBuf.length },
+      { buffer: 0, byteOffset: posBuf.length + normBuf.length + morphBuf.length, byteLength: idxBuf.length },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: vcount, type: "VEC3" },
+      { bufferView: 1, componentType: 5126, count: vcount, type: "VEC3" },
+      { bufferView: 2, componentType: 5126, count: vcount, type: "VEC3" },
+      { bufferView: 3, componentType: 5123, count: idx.length, type: "SCALAR" },
+    ],
+    materials: [
+      {
+        pbrMetallicRoughness: { baseColorFactor: [0.35, 0.50, 0.92, 1.0] },
+        extensions: {
+          VRMC_materials_mtoon: {
+            shadeColorFactor: [0.15, 0.22, 0.48],
+            shadingShiftFactor: -0.05,
+            shadingToonyFactor: 0.85,
+            parametricRimColorFactor: [0.4, 0.6, 1.0],
+            parametricRimFresnelPowerFactor: 3.0,
+            outlineWidthMode: "worldCoordinates",
+            outlineWidthFactor: 0.008,
+            outlineColorFactor: [0.08, 0.06, 0.14],
+          },
+        },
+      },
+    ],
+    meshes: [
+      {
+        primitives: [
+          {
+            attributes: { POSITION: 0, NORMAL: 1 },
+            indices: 3,
+            material: 0,
+            targets: [{ POSITION: 2 }],
+          },
+        ],
+      },
+    ],
+    nodes: [
+      { name: "hips", translation: [0, 0.8, 0], children: [1] },
+      { name: "head", translation: [0, 0.6, 0], children: [2] },
+      { name: "hair_strand", translation: [0.16, 0.0, 0.0] },
+      { name: "body_mesh", mesh: 0 },
+    ],
+    extensions: {
+      VRMC_vrm: {
+        specVersion: "1.0",
+        humanoid: { humanBones: { hips: { node: 0 }, head: { node: 1 } } },
+      },
+      VRMC_springBone: {
+        springs: [{ joints: [{ node: 2, stiffness: 0.7, dragForce: 0.35, gravityPower: 0.2, hitRadius: 0.02 }] }],
+      },
+    },
+  };
+  let jbuf = Buffer.from(JSON.stringify(jsonObj), "utf8");
+  if (jbuf.length % 4 !== 0) jbuf = Buffer.concat([jbuf, Buffer.alloc(4 - (jbuf.length % 4), 0x20)]);
+  const total = 12 + 8 + jbuf.length + 8 + bin.length;
+  const hdr = Buffer.alloc(12);
+  hdr.write("glTF", 0, "ascii");
+  hdr.writeUInt32LE(2, 4);
+  hdr.writeUInt32LE(total, 8);
+  const jh = Buffer.alloc(8);
+  jh.writeUInt32LE(jbuf.length, 0);
+  jh.writeUInt32LE(0x4e4f534a, 4);
+  const bh = Buffer.alloc(8);
+  bh.writeUInt32LE(bin.length, 0);
+  bh.writeUInt32LE(0x004e4942, 4);
+  fs.writeFileSync(filePath, Buffer.concat([hdr, jh, jbuf, bh, bin]));
+}
+
+function createSidecar(envOverride = {}) {
+  const env = { ...process.env };
+  delete env.SYLPHIRA_CUBISM_CORE_PATH;
+  Object.assign(env, envOverride);
+  const child = spawn(BIN, [], { stdio: ["pipe", "pipe", "pipe"], env });
+  let buf = Buffer.alloc(0);
+  const waiters = [];
+  let closed = false;
+
+  const pump = () => {
+    while (waiters.length > 0) {
+      const w = waiters[0];
+      if (buf.length >= w.need) {
+        const chunk = buf.subarray(0, w.need);
+        buf = buf.subarray(w.need);
+        waiters.shift();
+        w.resolve(chunk);
+      } else if (closed) {
+        waiters.shift();
+        w.reject(new Error("sidecar closed unexpectedly"));
+      } else {
+        break;
+      }
+    }
+  };
+  child.stdout.on("data", (d) => {
+    buf = Buffer.concat([buf, d]);
+    pump();
+  });
+  child.on("close", () => {
+    closed = true;
+    pump();
+  });
+
+  const readExact = (n) =>
+    new Promise((resolve, reject) => {
+      waiters.push({ need: n, resolve, reject });
+      pump();
+    });
+
+  return {
+    child,
+    async exchange(obj) {
+      const payload = Buffer.from(JSON.stringify(obj), "utf8");
+      const lp = Buffer.alloc(4);
+      lp.writeUInt32LE(payload.length, 0);
+      child.stdin.write(lp);
+      child.stdin.write(payload);
+      const rlenBuf = await readExact(4);
+      const rlen = rlenBuf.readUInt32LE(0);
+      assert.ok(rlen >= 1 && rlen <= 8192, `header length out of bounds: ${rlen}`);
+      const hbuf = await readExact(rlen);
+      const header = JSON.parse(hbuf.toString("utf8"));
+      const bytes = header.bytes;
+      assert.ok(bytes >= 0 && bytes <= 640 * 640 * 4);
+      const pixels = bytes > 0 ? await readExact(bytes) : Buffer.alloc(0);
+      return { header, pixels };
+    },
+    waitExit() {
+      return new Promise((resolve) => child.once("exit", (code, sig) => resolve({ code, sig })));
+    },
+    kill() {
+      try { child.kill("SIGKILL"); } catch {}
+    },
+  };
+}
+
+function assertPremulBgra(pixels) {
+  for (let i = 0; i < pixels.length; i += 4) {
+    const b = pixels[i], g = pixels[i + 1], r = pixels[i + 2], a = pixels[i + 3];
+    assert.ok(b <= a && g <= a && r <= a, `non-premultiplied pixel at ${i}: [${b},${g},${r},${a}]`);
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("static sprite premultiplied BGRA, framing & multi-state lip-sync", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-sprite-"));
+  const p = createSidecar();
+  try {
+    const one = path.join(dir, "one.png");
+    makeSolidPng(one, 128, 64, 32, 128);
+    const { header: h0 } = await p.exchange({ type: "hello", version: 1 });
+    assert.deepEqual(h0.formats, ["sprite", "live2d", "vrm"]);
+
+    const { header: h1, pixels: px1 } = await p.exchange({
+      type: "open", version: 1, format: "sprite", modelPath: one, width: 2, height: 3,
+    });
+    assert.deepEqual(h1, { version: 1, ok: true, bytes: 24, width: 2, height: 3 });
+    assert.deepEqual([...px1.subarray(8, 16)], [16, 32, 64, 128, 0, 0, 0, 0]);
+    assertPremulBgra(px1);
+
+    const { header: h2, pixels: px2 } = await p.exchange({ type: "update" });
+    assert.deepEqual(h2, { version: 1, ok: true, bytes: 0 });
+    assert.equal(px2.length, 0);
+    assert.equal((await p.exchange({ type: "close" })).header.ok, true);
+    assert.equal((await p.waitExit()).code, 0);
+
+    // Multi-state sprite dir with framing check
+    const sdir = path.join(dir, "states");
+    fs.mkdirSync(sdir);
+    makeSolidPng(path.join(sdir, "idle.png"), 255, 0, 0, 255);
+    makeSolidPng(path.join(sdir, "talking.png"), 0, 255, 0, 255);
+    makeSolidPng(path.join(sdir, "thinking.png"), 0, 0, 255, 255);
+    const p2 = createSidecar();
+    try {
+      await p2.exchange({ type: "hello", version: 1 });
+      const op = await p2.exchange({ type: "open", version: 1, format: "sprite", modelPath: sdir, width: 2, height: 1 });
+      assert.deepEqual([...op.pixels.subarray(0, 4)], [0, 0, 255, 255]);
+      await sleep(50);
+      const th = await p2.exchange({ type: "update", state: "thinking" });
+      assert.deepEqual([...th.pixels.subarray(0, 4)], [255, 0, 0, 255]);
+      await sleep(50);
+      const tk = await p2.exchange({ type: "update", state: "idle", open: 1 });
+      assert.deepEqual([...tk.pixels.subarray(0, 4)], [0, 255, 0, 255]);
+      await p2.exchange({ type: "close" });
+      assert.equal((await p2.waitExit()).code, 0);
+    } finally { p2.kill(); }
+
+    // Banded framing test
+    const banded = path.join(dir, "banded.png");
+    makeBandedPng(banded, 30, 30);
+    const p3 = createSidecar();
+    try {
+      await p3.exchange({ type: "hello", version: 1 });
+      const bust = await p3.exchange({
+        type: "open", version: 1, format: "sprite", modelPath: banded, width: 12, height: 12, framing: "bust",
+      });
+      assert.equal(bust.header.ok, true);
+      assert.deepEqual([...bust.pixels.subarray(0, 4)], [0, 0, 255, 255]);
+      for (let i = 0; i < bust.pixels.length; i += 4) {
+        assert.notDeepEqual([...bust.pixels.subarray(i, i + 4)], [255, 0, 0, 255]);
+      }
+      await p3.exchange({ type: "close" });
+    } finally { p3.kill(); }
+  } finally {
+    p.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("VRM GLB open, full/waist/bust framing, update & --dump-sequence", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-vrm-"));
+  const vrmPath = path.join(dir, "avatar.vrm");
+  makeVrmFixture(vrmPath);
+  try {
+    for (const framing of ["full", "waist", "bust"]) {
+      const p = createSidecar();
+      try {
+        await p.exchange({ type: "hello", version: 1 });
+        const { header, pixels } = await p.exchange({
+          type: "open", version: 1, format: "vrm", modelPath: vrmPath, width: 64, height: 64, framing,
+        });
+        assert.equal(header.ok, true);
+        assert.equal(pixels.length, 64 * 64 * 4);
+        assertPremulBgra(pixels);
+        let opaque = 0;
+        for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 0) opaque++;
+        assert.ok(opaque > 50, `expected visible VRM pixels for framing=${framing}, got ${opaque}`);
+        await sleep(50);
+        const upd = await p.exchange({ type: "update", state: "talking", open: 0.85, form: 0.25 });
+        assert.equal(upd.header.ok, true);
+        assert.equal(upd.pixels.length, 64 * 64 * 4);
+        assert.equal((await p.exchange({ type: "close" })).header.ok, true);
+        assert.equal((await p.waitExit()).code, 0);
+      } finally { p.kill(); }
+    }
+
+    // --dump-sequence emits 7 valid PNG files
+    const seqDir = path.join(dir, "seq");
+    const proc = spawn(BIN, ["--dump-sequence", seqDir, "--model", vrmPath, "--size", "160x160"], { stdio: "ignore" });
+    const code = await new Promise((res) => proc.once("exit", res));
+    assert.equal(code, 0);
+    for (const name of [
+      "01_neutral.png", "02_idle.png", "03_excited.png", "04_expression.png",
+      "05_blink.png", "06_lipsync.png", "07_head_turn_physics.png",
+    ]) {
+      const fp = path.join(seqDir, name);
+      const data = fs.readFileSync(fp);
+      assert.ok(data.length > 100);
+      assert.deepEqual([...data.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Live2D manifest open, cubismCorePath validation & protocol error safety", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-l2d-"));
+  const core = path.join(dir, "libLive2DCubismCore.so");
+  const validModel = path.join(dir, "hero.model3.json");
+  const emptyModel = path.join(dir, "empty.model3.json");
+  const texPng = path.join(dir, "atlas.png");
+  const notVrm = path.join(dir, "not_vrm.png");
+  fs.writeFileSync(core, "placeholder");
+  makeSolidPng(texPng, 40, 120, 240, 255);
+  makeSolidPng(notVrm, 255, 0, 0, 255);
+  fs.writeFileSync(emptyModel, "{}");
+  fs.writeFileSync(
+    validModel,
+    JSON.stringify({ Version: 3, FileReferences: { Moc: "hero.moc3", Textures: ["atlas.png"] } })
+  );
+
+  try {
+    // 1. No core configured -> cubism_core_unconfigured, plus general error checks (no leaked paths!)
+    const p1 = createSidecar();
+    try {
+      const r0 = await p1.exchange({ type: "open", version: 1, format: "sprite", modelPath: notVrm, width: 2, height: 1 });
+      assert.equal(r0.header.error, "hello_required");
+      assert.equal((await p1.exchange({ type: "hello", version: 2 })).header.error, "unsupported_version");
+      await p1.exchange({ type: "hello", version: 1 });
+      const rd = await p1.exchange({ type: "open", version: 1, format: "sprite", modelPath: notVrm, width: 641, height: 1 });
+      assert.equal(rd.header.error, "invalid_dimensions");
+      assert.equal(JSON.stringify(rd.header).includes(dir), false);
+      const rp = await p1.exchange({ type: "open", version: 1, format: "sprite", modelPath: "relative.png", width: 2, height: 1 });
+      assert.equal(rp.header.error, "invalid_model_path");
+      const rl = await p1.exchange({ type: "open", version: 1, format: "live2d", modelPath: validModel, width: 32, height: 32 });
+      assert.equal(rl.header.error, "cubism_core_unconfigured");
+      assert.equal(JSON.stringify(rl.header).includes(dir), false);
+      const rv = await p1.exchange({ type: "open", version: 1, format: "vrm", modelPath: notVrm, width: 32, height: 32 });
+      assert.equal(rv.header.error, "invalid_vrm_path");
+      p1.child.stdin.end();
+      assert.equal((await p1.waitExit()).code, 0);
+    } finally { p1.kill(); }
+
+    // 2. Core configured -> mismatch rejected, empty manifest rejected, valid manifest renders premul BGRA!
+    const p2 = createSidecar({ SYLPHIRA_CUBISM_CORE_PATH: core });
+    try {
+      await p2.exchange({ type: "hello", version: 1 });
+      const mm = await p2.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: validModel, cubismCorePath: notVrm, width: 32, height: 32,
+      });
+      assert.equal(mm.header.error, "cubism_core_mismatch");
+      assert.equal(JSON.stringify(mm.header).includes(dir), false);
+      const em = await p2.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: emptyModel, cubismCorePath: core, width: 32, height: 32,
+      });
+      assert.equal(em.header.error, "live2d_open_failed");
+      const ok = await p2.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: validModel, cubismCorePath: core, width: 32, height: 32,
+      });
+      assert.equal(ok.header.ok, true);
+      assert.equal(ok.pixels.length, 32 * 32 * 4);
+      assertPremulBgra(ok.pixels);
+      assert.equal((await p2.exchange({ type: "update", state: "bogus" })).header.error, "invalid_state");
+      await p2.exchange({ type: "close" });
+      assert.equal((await p2.waitExit()).code, 0);
+    } finally { p2.kill(); }
+
+    // 3. Oversized length prefix terminates cleanly with non-zero exit
+    const p3 = createSidecar();
+    try {
+      const bad = Buffer.alloc(4);
+      bad.writeUInt32LE(8193, 0);
+      p3.child.stdin.write(bad);
+      const { code } = await p3.waitExit();
+      assert.notEqual(code, 0);
+    } finally { p3.kill(); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
