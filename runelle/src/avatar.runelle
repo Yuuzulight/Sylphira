@@ -1,4 +1,4 @@
-// Sylphira Runelle 1.1.0: AvatarState, Arbiter & Multi-State Sprite Loader
+// Sylphira Runelle 1.1.0: AvatarState, Arbiter & Multi-State Animated Sprite Loader
 module avatar
 
 export const ST_IDLE: Int = 0
@@ -198,13 +198,14 @@ fn arbiter_resolve(a: Int, now_ms: Int) -> Int {
   return 1
 }
 
-// --- Sprite / Static PNG Avatar ---
-// Handle (56 bytes = 14 i32):
+// --- Sprite / Animated Image Avatar (PNG, APNG, GIF87a/89a, WebP VP8L) ---
+// Handle (64 bytes = 16 i32):
 //   [0]=is_static, [1]=state, [2]=mouth_open, [3]=blink_on,
 //   [4]=dirty, [5]=out_w, [6]=out_h, [7]=framing,
-//   [8]=slots_vec (24 handles: 0..11 normal, 12..23 talking),
-//   [9]=blink_h (0 if none), [10]=src_w, [11]=src_h,
-//   [12]=frame_bgra_h, [13]=blink_timer_ms
+//   [8]=slots_vec (24 anim ids: 0..11 normal, 12..23 talking),
+//   [9]=blink_aid (0 if none), [10]=src_w, [11]=src_h,
+//   [12]=frame_bgra_h, [13]=blink_timer_ms,
+//   [14]=anim_frame_idx, [15]=anim_elapsed_ms
 
 //@needs heap
 fn sprite_free(sp: Int) -> Int {
@@ -213,14 +214,14 @@ fn sprite_free(sp: Int) -> Int {
   if slots > 0 {
     let mut i = 0
     while i < vec_len(slots) {
-      let h = vec_get(slots, i)
-      if h > 0 { r4_free(h) }
+      let aid = vec_get(slots, i)
+      if aid > 0 { syl_anim_free(aid) }
       i = i + 1
     }
     vec_free(slots)
   }
-  let bh = r4_get32(sp, 9)
-  if bh > 0 { r4_free(bh) }
+  let ba = r4_get32(sp, 9)
+  if ba > 0 { syl_anim_free(ba) }
   let fh = r4_get32(sp, 12)
   if fh > 0 { r4_free(fh) }
   return r4_free(sp)
@@ -248,6 +249,15 @@ fn sprite_slot_name(st: Int, talking: Int) -> Int {
 }
 
 //@needs heap
+fn sprite_is_single_supported(path_h: Int) -> Int {
+  if s_ends_ci_lit(path_h, ".png") != 0 { return 1 }
+  if s_ends_ci_lit(path_h, ".apng") != 0 { return 1 }
+  if s_ends_ci_lit(path_h, ".gif") != 0 { return 1 }
+  if s_ends_ci_lit(path_h, ".webp") != 0 { return 1 }
+  return 0
+}
+
+//@needs heap
 fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: Int) -> Int {
   let slots = vec_new()
   let mut i = 0
@@ -259,7 +269,7 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
   let mut is_static = 0
   let mut src_w = 0
   let mut src_h = 0
-  let mut blink_h = 0
+  let mut blink_aid = 0
 
   if syl_path_is_dir(canon_path) != 0 {
     // Budget check across all known sprite files
@@ -278,7 +288,7 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
             r4_set32(err_box, 0, SPRITE_ERR_INVALID_PATH)
             return 0
           }
-          let prc = syl_png_peek_size(fpath, wh)
+          let prc = syl_img_peek_size(fpath, wh)
           if prc == -2 {
             r4_free(fpath); r4_free(wh); vec_free(slots)
             r4_set32(err_box, 0, SPRITE_ERR_PIXEL_BUDGET)
@@ -310,42 +320,42 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
       st = st + 1
     }
 
-    // Load idle.png (required)
+    // Load idle.png (required; may also be animated APNG)
     let idle_path = s_path_join_lit(canon_path, "idle.png")
     if syl_path_is_file(idle_path) == 0 {
       r4_free(idle_path); r4_free(wh); vec_free(slots)
       r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
       return 0
     }
-    let idle_px = syl_png_decode_bgra(idle_path, wh)
+    let idle_aid = syl_anim_open(idle_path, wh)
     r4_free(idle_path)
-    if idle_px <= 0 {
+    if idle_aid <= 0 {
       r4_free(wh); vec_free(slots)
       r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
       return 0
     }
     src_w = r4_get32(wh, 0)
     src_h = r4_get32(wh, 1)
-    vec_set(slots, ST_IDLE, idle_px)
+    vec_set(slots, ST_IDLE, idle_aid)
 
-    // Load optional state and state-talking PNGs
+    // Load optional state and state-talking sprites
     st = 1
     while st < 12 {
       let nname = sprite_slot_name(st, 0)
       let npath = s_path_join(canon_path, nname)
       r4_free(nname)
       if syl_path_is_file(npath) != 0 {
-        let px = syl_png_decode_bgra(npath, wh)
-        if px <= 0 || r4_get32(wh, 0) != src_w || r4_get32(wh, 1) != src_h {
-          if px > 0 { r4_free(px) }
+        let aid = syl_anim_open(npath, wh)
+        if aid <= 0 || r4_get32(wh, 0) != src_w || r4_get32(wh, 1) != src_h {
+          if aid > 0 { syl_anim_free(aid) }
           r4_free(npath); r4_free(wh)
           let mut j = 0
-          while j < 24 { let h = vec_get(slots, j); if h > 0 { r4_free(h) }; j = j + 1 }
+          while j < 24 { let h = vec_get(slots, j); if h > 0 { syl_anim_free(h) }; j = j + 1 }
           vec_free(slots)
           r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
           return 0
         }
-        vec_set(slots, st, px)
+        vec_set(slots, st, aid)
       }
       r4_free(npath)
       if st != ST_TALKING {
@@ -353,17 +363,17 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
         let tpath = s_path_join(canon_path, tname)
         r4_free(tname)
         if syl_path_is_file(tpath) != 0 {
-          let px = syl_png_decode_bgra(tpath, wh)
-          if px <= 0 || r4_get32(wh, 0) != src_w || r4_get32(wh, 1) != src_h {
-            if px > 0 { r4_free(px) }
+          let aid = syl_anim_open(tpath, wh)
+          if aid <= 0 || r4_get32(wh, 0) != src_w || r4_get32(wh, 1) != src_h {
+            if aid > 0 { syl_anim_free(aid) }
             r4_free(tpath); r4_free(wh)
             let mut j = 0
-            while j < 24 { let h = vec_get(slots, j); if h > 0 { r4_free(h) }; j = j + 1 }
+            while j < 24 { let h = vec_get(slots, j); if h > 0 { syl_anim_free(h) }; j = j + 1 }
             vec_free(slots)
             r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
             return 0
           }
-          vec_set(slots, 12 + st, px)
+          vec_set(slots, 12 + st, aid)
         }
         r4_free(tpath)
       }
@@ -373,17 +383,17 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
     // Optional blink.png overlay frame
     let bpath = s_path_join_lit(canon_path, "blink.png")
     if syl_path_is_file(bpath) != 0 {
-      let bp = syl_png_decode_bgra(bpath, wh)
-      if bp > 0 && r4_get32(wh, 0) == src_w && r4_get32(wh, 1) == src_h {
-        blink_h = bp
-      } else if bp > 0 {
-        r4_free(bp)
+      let ba = syl_anim_open(bpath, wh)
+      if ba > 0 && r4_get32(wh, 0) == src_w && r4_get32(wh, 1) == src_h {
+        blink_aid = ba
+      } else if ba > 0 {
+        syl_anim_free(ba)
       }
     }
     r4_free(bpath)
-  } else if syl_path_is_file(canon_path) != 0 && s_ends_ci_lit(canon_path, ".png") != 0 {
+  } else if syl_path_is_file(canon_path) != 0 && sprite_is_single_supported(canon_path) != 0 {
     is_static = 1
-    let prc = syl_png_peek_size(canon_path, wh)
+    let prc = syl_img_peek_size(canon_path, wh)
     if prc == -2 {
       r4_free(wh); vec_free(slots)
       r4_set32(err_box, 0, SPRITE_ERR_PIXEL_BUDGET)
@@ -394,15 +404,15 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
       r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
       return 0
     }
-    let px = syl_png_decode_bgra(canon_path, wh)
-    if px <= 0 {
+    let aid = syl_anim_open(canon_path, wh)
+    if aid <= 0 {
       r4_free(wh); vec_free(slots)
       r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
       return 0
     }
     src_w = r4_get32(wh, 0)
     src_h = r4_get32(wh, 1)
-    vec_set(slots, ST_IDLE, px)
+    vec_set(slots, ST_IDLE, aid)
   } else {
     r4_free(wh); vec_free(slots)
     r4_set32(err_box, 0, SPRITE_ERR_INVALID_PATH)
@@ -410,7 +420,7 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
   }
 
   r4_free(wh)
-  let sp = r4_alloc(56)
+  let sp = r4_alloc(64)
   r4_set32(sp, 0, is_static)
   r4_set32(sp, 1, ST_IDLE)
   r4_set32(sp, 2, 0)
@@ -420,11 +430,13 @@ fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: I
   r4_set32(sp, 6, out_h)
   r4_set32(sp, 7, framing)
   r4_set32(sp, 8, slots)
-  r4_set32(sp, 9, blink_h)
+  r4_set32(sp, 9, blink_aid)
   r4_set32(sp, 10, src_w)
   r4_set32(sp, 11, src_h)
   r4_set32(sp, 12, r4_alloc(out_w * out_h * 4))
   r4_set32(sp, 13, 0)
+  r4_set32(sp, 14, 0)
+  r4_set32(sp, 15, 0)
   return sp
 }
 
@@ -456,6 +468,8 @@ fn sprite_set_state(sp: Int, st: Int) -> Int {
   r4_set32(sp, 1, st)
   let after = sprite_active_img(sp)
   if before != after {
+    r4_set32(sp, 14, 0)
+    r4_set32(sp, 15, 0)
     r4_set32(sp, 4, 1)
     return 1
   }
@@ -474,6 +488,8 @@ fn sprite_set_lip_sync(sp: Int, open_q16: Int) -> Int {
   }
   let after = sprite_active_img(sp)
   if before != after {
+    r4_set32(sp, 14, 0)
+    r4_set32(sp, 15, 0)
     r4_set32(sp, 4, 1)
     return 1
   }
@@ -482,21 +498,54 @@ fn sprite_set_lip_sync(sp: Int, open_q16: Int) -> Int {
 
 //@needs heap
 fn sprite_advance(sp: Int, dt_ms: Int) -> Int {
-  if r4_get32(sp, 0) != 0 || r4_get32(sp, 9) <= 0 { return 0 }
-  let t = r4_get32(sp, 13) + dt_ms
-  let cycle = t % 3800
-  r4_set32(sp, 13, cycle)
-  let want_blink = if cycle >= 3640 { 1 } else { 0 }
-  if want_blink != r4_get32(sp, 3) {
-    r4_set32(sp, 3, want_blink)
-    r4_set32(sp, 4, 1)
-    return 1
+  let mut changed = 0
+  if r4_get32(sp, 0) == 0 && r4_get32(sp, 9) > 0 {
+    let t = r4_get32(sp, 13) + dt_ms
+    let cycle = t % 3800
+    r4_set32(sp, 13, cycle)
+    let want_blink = if cycle >= 3640 { 1 } else { 0 }
+    if want_blink != r4_get32(sp, 3) {
+      r4_set32(sp, 3, want_blink)
+      r4_set32(sp, 14, 0)
+      r4_set32(sp, 15, 0)
+      r4_set32(sp, 4, 1)
+      changed = 1
+    }
   }
-  return 0
+  let aid = sprite_active_img(sp)
+  let nf = syl_anim_frame_count(aid)
+  if nf > 1 {
+    let mut fi = r4_get32(sp, 14) % nf
+    let mut el = r4_get32(sp, 15) + u_max(dt_ms, 0)
+    let mut steps = 0
+    while steps < nf {
+      let delay = u_max(syl_anim_frame_delay_ms(aid, fi), 10)
+      if el >= delay {
+        el = el - delay
+        fi = (fi + 1) % nf
+        changed = 1
+      } else {
+        steps = nf
+      }
+      steps = steps + 1
+    }
+    r4_set32(sp, 14, fi)
+    r4_set32(sp, 15, el)
+    if changed != 0 {
+      r4_set32(sp, 4, 1)
+    }
+  }
+  return changed
 }
 
 //@needs heap
 fn sprite_next_frame_due_ms(sp: Int) -> Int {
+  let aid = sprite_active_img(sp)
+  if syl_anim_frame_count(aid) > 1 {
+    let delay = u_max(syl_anim_frame_delay_ms(aid, r4_get32(sp, 14)), 10)
+    let rem = delay - r4_get32(sp, 15)
+    return u_max(rem, 1)
+  }
   if r4_get32(sp, 0) == 0 && r4_get32(sp, 9) > 0 { return 33 }
   return 0
 }
@@ -505,9 +554,9 @@ fn sprite_next_frame_due_ms(sp: Int) -> Int {
 fn sprite_prepare_frame(sp: Int) -> Int {
   let fh = r4_get32(sp, 12)
   if r4_get32(sp, 4) != 0 {
-    let img = sprite_active_img(sp)
-    syl_sprite_blit_framed(
-      img, r4_get32(sp, 10), r4_get32(sp, 11),
+    let aid = sprite_active_img(sp)
+    syl_anim_blit_framed(
+      aid, r4_get32(sp, 14),
       fh, r4_get32(sp, 5), r4_get32(sp, 6),
       r4_get32(sp, 7)
     )

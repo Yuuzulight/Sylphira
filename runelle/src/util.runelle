@@ -49,6 +49,13 @@ extern fn syl_verlet_step_h(state_h: Int, head_h: Int, grav_h: Int, dt_b: Int, s
 extern fn syl_png_peek_size(path_h: Int, out_wh_h: Int) -> Int
 extern fn syl_png_decode_bgra(path_h: Int, out_wh_h: Int) -> Int
 extern fn syl_png_encode_bgra(bgra_h: Int, w: Int, h: Int) -> Int
+extern fn syl_img_peek_size(path_h: Int, out_wh_h: Int) -> Int
+extern fn syl_anim_open(path_h: Int, out_wh_h: Int) -> Int
+extern fn syl_anim_free(aid: Int) -> Int
+extern fn syl_anim_frame_count(aid: Int) -> Int
+extern fn syl_anim_frame_delay_ms(aid: Int, idx: Int) -> Int
+extern fn syl_anim_blit_framed(aid: Int, idx: Int, dst_h: Int, dw: Int, dh: Int, framing: Int) -> Int
+extern fn syl_cubism_probe(core_path_h: Int, out_info_h: Int) -> Int
 extern fn syl_sprite_blit_framed(src_h: Int, sw: Int, sh: Int, dst_h: Int, dw: Int, dh: Int, framing: Int) -> Int
 extern fn syl_vrm_scene_new(vrm0_flip_z: Int, cap_verts: Int, cap_tris: Int, cap_nodes: Int) -> Int
 extern fn syl_vrm_free(sid: Int) -> Int

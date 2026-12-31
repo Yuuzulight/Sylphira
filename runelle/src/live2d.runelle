@@ -7,10 +7,11 @@ export const L2D_ERR_CORE_INVALID: Int = 2
 export const L2D_ERR_CORE_MISMATCH: Int = 3
 export const L2D_ERR_OPEN_FAILED: Int = 4
 
-// Handle (48 bytes = 12 i32):
+// Handle (60 bytes = 15 i32):
 //   [0]=l2d_scene_id, [1]=state, [2]=open_bits, [3]=form_bits,
 //   [4]=eye_open_bits, [5]=angle_x_bits, [6]=angle_y_bits, [7]=time_ms,
-//   [8]=out_w, [9]=out_h, [10]=framing, [11]=frame_bgra_h
+//   [8]=out_w, [9]=out_h, [10]=framing, [11]=frame_bgra_h,
+//   [12]=core_probe_rc, [13]=core_version, [14]=core_latest_moc_ver
 
 //@needs heap
 fn l2d_free(ld: Int) -> Int {
@@ -130,12 +131,17 @@ fn l2d_open(canon_model_path: Int, req_core_h: Int, out_w: Int, out_h: Int, fram
   if l2d_validate_core(req_core_h, err_box) == 0 {
     return 0
   }
+  let info = r4_alloc(8)
+  let probe_rc = syl_cubism_probe(req_core_h, info)
+  let core_ver = r4_get32(info, 0)
+  let core_moc_ver = r4_get32(info, 1)
+  r4_free(info)
   let lid = l2d_load_manifest(canon_model_path, extreme_limits)
   if lid <= 0 {
     r4_set32(err_box, 0, L2D_ERR_OPEN_FAILED)
     return 0
   }
-  let ld = r4_alloc(48)
+  let ld = r4_alloc(60)
   r4_set32(ld, 0, lid)
   r4_set32(ld, 1, ST_IDLE)
   r4_set32(ld, 2, 0)
@@ -148,6 +154,9 @@ fn l2d_open(canon_model_path: Int, req_core_h: Int, out_w: Int, out_h: Int, fram
   r4_set32(ld, 9, out_h)
   r4_set32(ld, 10, framing)
   r4_set32(ld, 11, r4_alloc(out_w * out_h * 4))
+  r4_set32(ld, 12, probe_rc)
+  r4_set32(ld, 13, core_ver)
+  r4_set32(ld, 14, core_moc_ver)
   return ld
 }
 

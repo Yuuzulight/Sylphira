@@ -14,4 +14,5 @@ lib src/vrm.runelle
 lib src/live2d.runelle
 lib src/tracking.runelle
 lib src/embed.runelle
+lib src/host.runelle
 test tests/unit_test.runelle

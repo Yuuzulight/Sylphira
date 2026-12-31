@@ -5,6 +5,7 @@ program
 fn syl_print_help() -> Int {
   println_lit("sylphira 1.1.0 (Runelle 1.1.0 native)")
   println_lit("  (no args)                                          Run Embed Protocol v1 stdio sidecar")
+  println_lit("  host [options]                                     Run standalone desktop / OBS presenter")
   println_lit("  --headless-benchmark N [--size WxH] [--out-json F] [--model F]")
   println_lit("  --dump-sequence DIR [--model F] [--size WxH]       Render 7 showcase pose PNGs")
   println_lit("  --version                                          Print version")
@@ -273,6 +274,8 @@ fn main() -> Int {
     rc = syl_cmd_benchmark(args)
   } else if s_eq_lit(cmd, "--dump-sequence") != 0 {
     rc = syl_cmd_dump_sequence(args)
+  } else if s_eq_lit(cmd, "host") != 0 {
+    rc = syl_cmd_host(args)
   } else {
     eprintln_lit("sylphira: unknown argument. Run 'sylphira --help'.")
     rc = 2

@@ -260,6 +260,17 @@ fn main() -> Int {
   }
   fails = fails + t_assert(syl_live_allocs() == 0, "zero leaked C11 scenes after stress loop")
 
+  // 9. Opt-in CUDA IPC probe returns -1 cleanly on CPU-only host + headless GUI frame hash
+  fails = fails + t_assert(host_cuda_ipc_probe(64) == -1 || gpu_available() != 0, "CUDA IPC probe safe on CPU/GPU host")
+  let gtitle = "SylphiraTest"
+  let gwin = gui_open(16, 16, gtitle, GUI_FLAG_HEADLESS)
+  r4_free(gtitle)
+  gui_clear(gwin, gui_rgb(0, 255, 0))
+  gui_set_pixel(gwin, 4, 4, gui_rgb(255, 0, 128))
+  gui_present(gwin)
+  fails = fails + t_assert(gui_frame_hash(gwin) != 0, "headless GUI frame hash non-zero")
+  gui_close(gwin)
+
   if fails == 0 {
     println_lit("PASS: all sylphira runelle unit tests passed (0 failures, 1200-iter stress loop clean).")
     return 0

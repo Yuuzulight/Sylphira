@@ -406,7 +406,9 @@ fn emb_handle_update(sess: Int, req: Int) -> Int {
   if bk == BACKEND_SPRITE {
     if sprite_set_state(obj, st) != 0 { changed = 1 }
     if sprite_set_lip_sync(obj, lipsync_open_q16(ls)) != 0 { changed = 1 }
-    if sprite_advance(obj, dt) != 0 { changed = 1 }
+    if changed == 0 {
+      if sprite_advance(obj, dt) != 0 { changed = 1 }
+    }
   } else if bk == BACKEND_LIVE2D {
     r4_set32(obj, 1, st)
     r4_set32(obj, 2, lipsync_open_f32_bits(ls))

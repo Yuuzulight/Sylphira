@@ -39,22 +39,263 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #endif
 #endif
 
 /* ============================================================================
- * Sylphira Portable C11 Host Bridge, PNG Codec, Float/Verlet Math &
- * MToon Premultiplied-BGRA Software Rasterizer for Runelle 1.1.0
+ * Sylphira Portable C11 Host Bridge, PNG/APNG/GIF/WebP VP8L Codecs,
+ * Float/Verlet Math, Opt-In Cubism Core Probe & MToon Software Rasterizer
  *
  * Strictly obeys Runelle Stage-4 ABI:
  *   - Interoperates via public r4_alloc/r4_free/r4_len/r4_get8/r4_set8/r4_get32/r4_set32
  *   - Every exported syl_* symbol takes <= 8 int32_t params and returns int32_t
  *   - Zero compiler warnings under -std=c11 -O2 -Wall -Wextra -Werror
  *   - Portable across Linux x64/ARM64, macOS ARM64/x64, and Windows x64
+ *   - Compiling with -DSYLPHIRA_FFI_STANDALONE emits libsylphira.a (sylphira.h C ABI,
+ *     zero main, zero r4_* symbols)
  * ============================================================================
  */
+
+#define SYL_MAX_JSON_BYTES 8192U
+#define SYL_MAX_SCENES 16
+#define SYL_MAX_L2D_SCENES 16
+#define SYL_MAX_TEX_DIM 4096U
+#define SYL_MAX_TEX_BYTES (64U * 1024U * 1024U)
+#define SYL_PI_F 3.14159265358979323846f
+
+/* --- Pure C11 Shared Helpers (Zero r4_* or libm Dependencies) --- */
+
+#ifndef SYLPHIRA_FFI_STANDALONE
+static int sh_ascii_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+}
+
+static int sh_streq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (sh_ascii_lower((unsigned char)*a) != sh_ascii_lower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static const char *sh_basename_cstr(const char *p) {
+    if (!p) return "";
+    const char *last = p;
+    for (const char *s = p; *s; s++) {
+        if (*s == '/' || *s == '\\') last = s + 1;
+    }
+    return last;
+}
+#endif
+
+#ifdef SYLPHIRA_FFI_STANDALONE
+static int sh_is_valid_utf8(const char *s) {
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned char c = *p;
+        if (c < 0x80U) {
+            p++;
+        } else if (c >= 0xC2U && c <= 0xDFU) {
+            if ((p[1] & 0xC0U) != 0x80U) return 0;
+            p += 2;
+        } else if (c >= 0xE0U && c <= 0xEFU) {
+            unsigned char c1 = p[1], c2 = p[2];
+            if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U) return 0;
+            if (c == 0xE0U && c1 < 0xA0U) return 0; /* overlong */
+            if (c == 0xEDU && c1 >= 0xA0U) return 0; /* surrogate */
+            p += 3;
+        } else if (c >= 0xF0U && c <= 0xF4U) {
+            unsigned char c1 = p[1], c2 = p[2], c3 = p[3];
+            if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U || (c3 & 0xC0U) != 0x80U) return 0;
+            if (c == 0xF0U && c1 < 0x90U) return 0; /* overlong */
+            if (c == 0xF4U && c1 >= 0x90U) return 0; /* > U+10FFFF */
+            p += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+#ifndef SYLPHIRA_FFI_STANDALONE
+static int sh_is_abs_local_cstr(const char *p) {
+    if (!p || !p[0]) return 0;
+#if defined(_WIN32)
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+        p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
+        return 1;
+    }
+    if (strncmp(p, "\\\\?\\", 4) == 0 &&
+        ((p[4] >= 'A' && p[4] <= 'Z') || (p[4] >= 'a' && p[4] <= 'z')) &&
+        p[5] == ':' && p[6] == '\\') {
+        return 1;
+    }
+    return 0;
+#else
+    return p[0] == '/';
+#endif
+}
+
+static char *sh_path_canonical_cstr(const char *p) {
+    if (!p || !sh_is_abs_local_cstr(p)) return NULL;
+#if defined(_WIN32)
+    char resolved[MAX_PATH * 4];
+    DWORD n = GetFullPathNameA(p, (DWORD)sizeof(resolved), resolved, NULL);
+    if (n == 0 || n >= sizeof(resolved) || !sh_is_abs_local_cstr(resolved)) return NULL;
+    DWORD attr = GetFileAttributesA(resolved);
+    if (attr == INVALID_FILE_ATTRIBUTES) return NULL;
+    size_t len = strlen(resolved);
+    char *out = (char *)malloc(len + 1U);
+    if (!out) return NULL;
+    memcpy(out, resolved, len + 1U);
+    return out;
+#else
+    char *resolved = realpath(p, NULL);
+    if (!resolved) return NULL;
+    if (!sh_is_abs_local_cstr(resolved)) {
+        free(resolved);
+        return NULL;
+    }
+    return resolved;
+#endif
+}
+#endif
+
+static int sh_path_is_file_cstr(const char *p) {
+    if (!p) return 0;
+#if defined(_WIN32)
+    struct _stat st;
+    return (_stat(p, &st) == 0 && (st.st_mode & _S_IFREG) != 0) ? 1 : 0;
+#else
+    struct stat st;
+    return (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+#endif
+}
+
+#ifdef SYLPHIRA_FFI_STANDALONE
+static int sh_path_is_dir_cstr(const char *p) {
+    if (!p) return 0;
+#if defined(_WIN32)
+    struct _stat st;
+    return (_stat(p, &st) == 0 && (st.st_mode & _S_IFDIR) != 0) ? 1 : 0;
+#else
+    struct stat st;
+    return (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+#endif
+}
+#endif
+
+static uint8_t *sh_read_file_all_cstr(const char *p, size_t max_bytes, size_t *out_len) {
+    if (!p || !out_len) return NULL;
+    *out_len = 0U;
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long fsz = ftell(fp);
+    if (fsz < 0 || (uint64_t)fsz > (uint64_t)max_bytes) {
+        fclose(fp);
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t n = (size_t)fsz;
+    uint8_t *buf = (uint8_t *)malloc(n > 0U ? n : 1U);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t got = (n > 0U) ? fread(buf, 1U, n, fp) : 0U;
+    fclose(fp);
+    if (got != n) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = n;
+    return buf;
+}
+
+#ifndef SYLPHIRA_FFI_STANDALONE
+static int sh_cubism_core_name_ok(const char *path) {
+    const char *base = sh_basename_cstr(path);
+    return sh_streq_ci(base, "liblive2dcubismcore.so") ||
+           sh_streq_ci(base, "liblive2dcubismcore.dylib") ||
+           sh_streq_ci(base, "live2dcubismcore.dll");
+}
+
+/* Strictly gated on validated SYLPHIRA_CUBISM_CORE_PATH; never auto-loads untrusted binaries.
+ * Returns: 1 if probed OK (csmGetVersion found), 0 if absent/unloadable/missing symbol, -1 if rejected. */
+static int sh_cubism_probe_cstr(const char *req_core_path, uint32_t *out_ver, uint32_t *out_moc_ver) {
+    if (out_ver) *out_ver = 0U;
+    if (out_moc_ver) *out_moc_ver = 0U;
+    const char *cfg_raw = getenv("SYLPHIRA_CUBISM_CORE_PATH");
+    if (!cfg_raw || !cfg_raw[0]) return -1;
+    char *cfg = sh_path_canonical_cstr(cfg_raw);
+    if (!cfg || !sh_path_is_file_cstr(cfg) || !sh_cubism_core_name_ok(cfg)) {
+        free(cfg);
+        return -1;
+    }
+    if (req_core_path && req_core_path[0]) {
+        char *req_canon = sh_path_canonical_cstr(req_core_path);
+        int matched = (req_canon && strcmp(req_canon, cfg) == 0);
+        free(req_canon);
+        if (!matched) {
+            free(cfg);
+            return -1;
+        }
+    }
+    typedef uint32_t (*ShCsmU32Fn)(void);
+    int rc = 0;
+#if defined(_WIN32)
+    HMODULE mod = LoadLibraryA(cfg);
+    free(cfg);
+    if (!mod) return 0;
+    FARPROC sv = GetProcAddress(mod, "csmGetVersion");
+    FARPROC sm = GetProcAddress(mod, "csmGetLatestMocVersion");
+    if (sv) {
+        ShCsmU32Fn fn_ver = NULL;
+        memcpy(&fn_ver, &sv, sizeof(fn_ver));
+        if (out_ver) *out_ver = fn_ver();
+        rc = 1;
+    }
+    if (sm) {
+        ShCsmU32Fn fn_moc = NULL;
+        memcpy(&fn_moc, &sm, sizeof(fn_moc));
+        if (out_moc_ver) *out_moc_ver = fn_moc();
+    }
+    FreeLibrary(mod);
+#else
+    void *mod = dlopen(cfg, RTLD_LAZY | RTLD_LOCAL);
+    free(cfg);
+    if (!mod) return 0;
+    void *sv = dlsym(mod, "csmGetVersion");
+    void *sm = dlsym(mod, "csmGetLatestMocVersion");
+    if (sv) {
+        ShCsmU32Fn fn_ver = NULL;
+        memcpy(&fn_ver, &sv, sizeof(fn_ver));
+        if (out_ver) *out_ver = fn_ver();
+        rc = 1;
+    }
+    if (sm) {
+        ShCsmU32Fn fn_moc = NULL;
+        memcpy(&fn_moc, &sm, sizeof(fn_moc));
+        if (out_moc_ver) *out_moc_ver = fn_moc();
+    }
+    (void)dlclose(mod);
+#endif
+    return rc;
+}
 
 extern int32_t r4_alloc(int32_t bytes);
 extern int32_t r4_free(int32_t h);
@@ -63,13 +304,6 @@ extern int32_t r4_get8(int32_t h, int32_t idx);
 extern int32_t r4_set8(int32_t h, int32_t idx, int32_t v);
 extern int32_t r4_get32(int32_t h, int32_t idx);
 extern int32_t r4_set32(int32_t h, int32_t idx, int32_t v);
-
-#define SYL_MAX_JSON_BYTES 8192U
-#define SYL_MAX_SCENES 16
-#define SYL_MAX_L2D_SCENES 16
-#define SYL_MAX_TEX_DIM 4096U
-#define SYL_MAX_TEX_BYTES (64U * 1024U * 1024U)
-#define SYL_PI_F 3.14159265358979323846f
 
 static int32_t g_syl_live_scenes = 0;
 
@@ -402,25 +636,6 @@ int32_t syl_env_get(int32_t name_h) {
     free(name);
     if (!val) return 0;
     return sh_make_cstr_handle(val);
-}
-
-static int sh_is_abs_local_cstr(const char *p) {
-    if (!p || !p[0]) return 0;
-#if defined(_WIN32)
-    /* Disk prefix: C:\ or C:/ or verbatim \\?\C:\ */
-    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
-        p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
-        return 1;
-    }
-    if (strncmp(p, "\\\\?\\", 4) == 0 &&
-        ((p[4] >= 'A' && p[4] <= 'Z') || (p[4] >= 'a' && p[4] <= 'z')) &&
-        p[5] == ':' && p[6] == '\\') {
-        return 1;
-    }
-    return 0;
-#else
-    return p[0] == '/';
-#endif
 }
 
 int32_t syl_path_is_abs_local(int32_t path_h) {
@@ -1000,8 +1215,11 @@ int32_t syl_verlet_step_h(
     return 0;
 }
 
+#endif /* !SYLPHIRA_FFI_STANDALONE */
+
 /* --- CRC-32 & Adler-32 + RFC 1951 DEFLATE Inflater + RFC 2083 PNG Codec --- */
 
+#ifndef SYLPHIRA_FFI_STANDALONE
 static uint32_t g_crc_tab[256];
 static int g_crc_init = 0;
 
@@ -1041,6 +1259,7 @@ static void sh_put_be32(uint8_t *p, uint32_t v) {
     p[2] = (uint8_t)((v >> 8) & 0xFFU);
     p[3] = (uint8_t)(v & 0xFFU);
 }
+#endif
 
 static uint32_t sh_get_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -1382,59 +1601,24 @@ static void sh_decode_pixel_to_bgra(
     out_bgra[3] = a;
 }
 
-static uint8_t *sh_png_decode_mem(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h, int premult_bgra) {
-    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    if (!data || len < 33U || memcmp(data, sig, 8U) != 0) return NULL;
-    size_t pos = 8U;
-    uint32_t w = 0, h = 0;
-    uint8_t depth = 0, ctype = 0, interlace = 0;
-    int got_ihdr = 0;
-    const uint8_t *plte = NULL; size_t plte_n = 0;
-    const uint8_t *trns = NULL; size_t trns_n = 0;
-    uint8_t *idat = NULL; size_t idat_n = 0;
-
-    while (pos + 12U <= len) {
-        uint32_t clen = sh_get_be32(data + pos);
-        const uint8_t *ct = data + pos + 4U;
-        if (pos + 12U + (size_t)clen > len) { free(idat); return NULL; }
-        const uint8_t *cd = data + pos + 8U;
-        if (memcmp(ct, "IHDR", 4U) == 0 && clen == 13U) {
-            w = sh_get_be32(cd);
-            h = sh_get_be32(cd + 4U);
-            depth = cd[8]; ctype = cd[9];
-            if (cd[10] != 0 || cd[11] != 0) { free(idat); return NULL; }
-            interlace = cd[12];
-            if (w == 0 || h == 0 || w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM || interlace > 1U) {
-                free(idat); return NULL;
-            }
-            if ((uint64_t)w * (uint64_t)h * 4ULL > SYL_MAX_TEX_BYTES) {
-                free(idat); return NULL;
-            }
-            got_ihdr = 1;
-        } else if (memcmp(ct, "PLTE", 4U) == 0) {
-            if (clen % 3U != 0U) { free(idat); return NULL; }
-            plte = cd; plte_n = clen;
-        } else if (memcmp(ct, "tRNS", 4U) == 0) {
-            trns = cd; trns_n = clen;
-        } else if (memcmp(ct, "IDAT", 4U) == 0) {
-            uint8_t *ni = (uint8_t *)realloc(idat, idat_n + (size_t)clen);
-            if (!ni) { free(idat); return NULL; }
-            memcpy(ni + idat_n, cd, (size_t)clen);
-            idat = ni; idat_n += (size_t)clen;
-        } else if (memcmp(ct, "IEND", 4U) == 0) {
-            break;
-        }
-        pos += 12U + (size_t)clen;
-    }
-    if (!got_ihdr || !idat || idat_n == 0U) { free(idat); return NULL; }
+static uint8_t *sh_png_decode_raw_to_bgra(
+    const uint8_t *src_idat, size_t idat_n,
+    uint32_t w, uint32_t h,
+    uint8_t depth, uint8_t ctype, uint8_t interlace,
+    const uint8_t *plte, size_t plte_n,
+    const uint8_t *trns, size_t trns_n,
+    int premult_bgra
+) {
+    if (!src_idat || idat_n == 0U || w == 0U || h == 0U) return NULL;
+    if (w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM || interlace > 1U) return NULL;
+    if ((uint64_t)w * (uint64_t)h * 4ULL > SYL_MAX_TEX_BYTES) return NULL;
     uint32_t chans = (ctype == 6) ? 4U : (ctype == 2) ? 3U : (ctype == 4) ? 2U : (ctype == 0 || ctype == 3) ? 1U : 0U;
-    if (chans == 0U) { free(idat); return NULL; }
-    if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) { free(idat); return NULL; }
+    if (chans == 0U) return NULL;
+    if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) return NULL;
     size_t max_raw = ((size_t)h * (1U + (((size_t)w * chans * depth + 7U) / 8U))) + (size_t)h * 8U + 64U;
-    if (max_raw > SYL_MAX_TEX_BYTES * 2U) { free(idat); return NULL; }
+    if (max_raw > SYL_MAX_TEX_BYTES * 2U) return NULL;
     size_t raw_n = 0;
-    uint8_t *raw = sh_zlib_inflate(idat, idat_n, max_raw, &raw_n);
-    free(idat);
+    uint8_t *raw = sh_zlib_inflate(src_idat, idat_n, max_raw, &raw_n);
     if (!raw) return NULL;
 
     uint8_t *out = (uint8_t *)calloc((size_t)w * (size_t)h, 4U);
@@ -1506,11 +1690,65 @@ static uint8_t *sh_png_decode_mem(const uint8_t *data, size_t len, uint32_t *out
         }
     }
     free(raw);
+    return out;
+}
+
+static uint8_t *sh_png_decode_mem(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h, int premult_bgra) {
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!data || len < 33U || memcmp(data, sig, 8U) != 0) return NULL;
+    size_t pos = 8U;
+    uint32_t w = 0, h = 0;
+    uint8_t depth = 0, ctype = 0, interlace = 0;
+    int got_ihdr = 0;
+    const uint8_t *plte = NULL; size_t plte_n = 0;
+    const uint8_t *trns = NULL; size_t trns_n = 0;
+    uint8_t *idat = NULL; size_t idat_n = 0;
+
+    while (pos + 12U <= len) {
+        uint32_t clen = sh_get_be32(data + pos);
+        const uint8_t *ct = data + pos + 4U;
+        if ((uint64_t)clen > (uint64_t)(len - pos - 12U)) { free(idat); return NULL; }
+        const uint8_t *cd = data + pos + 8U;
+        if (memcmp(ct, "IHDR", 4U) == 0 && clen == 13U) {
+            w = sh_get_be32(cd);
+            h = sh_get_be32(cd + 4U);
+            depth = cd[8]; ctype = cd[9];
+            if (cd[10] != 0 || cd[11] != 0) { free(idat); return NULL; }
+            interlace = cd[12];
+            if (w == 0 || h == 0 || w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM || interlace > 1U) {
+                free(idat); return NULL;
+            }
+            if ((uint64_t)w * (uint64_t)h * 4ULL > SYL_MAX_TEX_BYTES) {
+                free(idat); return NULL;
+            }
+            got_ihdr = 1;
+        } else if (memcmp(ct, "PLTE", 4U) == 0) {
+            if (clen % 3U != 0U) { free(idat); return NULL; }
+            plte = cd; plte_n = clen;
+        } else if (memcmp(ct, "tRNS", 4U) == 0) {
+            trns = cd; trns_n = clen;
+        } else if (memcmp(ct, "IDAT", 4U) == 0) {
+            uint8_t *ni = (uint8_t *)realloc(idat, idat_n + (size_t)clen);
+            if (!ni) { free(idat); return NULL; }
+            memcpy(ni + idat_n, cd, (size_t)clen);
+            idat = ni; idat_n += (size_t)clen;
+        } else if (memcmp(ct, "IEND", 4U) == 0) {
+            break;
+        }
+        pos += 12U + (size_t)clen;
+    }
+    if (!got_ihdr || !idat || idat_n == 0U) { free(idat); return NULL; }
+    uint8_t *out = sh_png_decode_raw_to_bgra(
+        idat, idat_n, w, h, depth, ctype, interlace, plte, plte_n, trns, trns_n, premult_bgra
+    );
+    free(idat);
+    if (!out) return NULL;
     *out_w = w;
     *out_h = h;
     return out;
 }
 
+#ifndef SYLPHIRA_FFI_STANDALONE
 static uint8_t *sh_png_encode_rgba_mem(const uint8_t *bgra, uint32_t w, uint32_t h, size_t *out_len) {
     if (!bgra || w == 0 || h == 0) return NULL;
     size_t row_bytes = 1U + (size_t)w * 4U;
@@ -1574,6 +1812,1417 @@ static uint8_t *sh_png_encode_rgba_mem(const uint8_t *bgra, uint32_t w, uint32_t
     sh_put_be32(out + p, sh_crc32(out + p - 4U, 4U)); p += 4U;
     *out_len = p;
     return out;
+}
+#endif
+
+/* ============================================================================
+ * Animated Sprite Decoders (APNG, GIF87a/89a, WebP VP8L) — Zero External Deps
+ * ============================================================================ */
+
+#define SYLPHIRA_MAX_SPRITE_PIXELS (24U * 1024U * 1024U)
+#define SYL_MAX_ANIM_FRAMES 256U
+#define SYL_MAX_ANIM_BYTES (64U * 1024U * 1024U)
+#define SYL_MAX_ANIMS 128
+
+typedef struct {
+    uint8_t *bgra;     /* premultiplied BGRA, w * h * 4 bytes */
+    uint32_t delay_ms; /* 0 for static single frame */
+} ShAnimFrame;
+
+typedef struct {
+    uint32_t w;
+    uint32_t h;
+    ShAnimFrame *frames;
+    uint32_t nframes;
+    uint32_t loop_count;
+} ShAnimImg;
+
+static void sh_anim_free_contents(ShAnimImg *img) {
+    if (!img) return;
+    if (img->frames) {
+        for (uint32_t i = 0U; i < img->nframes; i++) {
+            free(img->frames[i].bgra);
+        }
+        free(img->frames);
+    }
+    memset(img, 0, sizeof(*img));
+}
+
+static int sh_anim_push_frame(ShAnimImg *img, uint8_t *bgra_owned, uint32_t delay_ms, size_t *total_bytes) {
+    if (!img || !bgra_owned || img->nframes >= SYL_MAX_ANIM_FRAMES) {
+        free(bgra_owned);
+        return -1;
+    }
+    size_t fbytes = (size_t)img->w * (size_t)img->h * 4U;
+    if (*total_bytes > SYL_MAX_ANIM_BYTES || fbytes > SYL_MAX_ANIM_BYTES - *total_bytes) {
+        free(bgra_owned);
+        return -1;
+    }
+    ShAnimFrame *nf = (ShAnimFrame *)realloc(img->frames, (size_t)(img->nframes + 1U) * sizeof(ShAnimFrame));
+    if (!nf) {
+        free(bgra_owned);
+        return -1;
+    }
+    img->frames = nf;
+    img->frames[img->nframes].bgra = bgra_owned;
+    img->frames[img->nframes].delay_ms = delay_ms;
+    img->nframes++;
+    *total_bytes += fbytes;
+    return 0;
+}
+
+static void sh_blend_over_premul(uint8_t *dst, const uint8_t *src) {
+    uint32_t sa = src[3];
+    if (sa == 0U) return;
+    if (sa == 255U) {
+        memcpy(dst, src, 4U);
+        return;
+    }
+    uint32_t inv = 255U - sa;
+    uint32_t b = (uint32_t)src[0] + ((uint32_t)dst[0] * inv + 127U) / 255U;
+    uint32_t g = (uint32_t)src[1] + ((uint32_t)dst[1] * inv + 127U) / 255U;
+    uint32_t r = (uint32_t)src[2] + ((uint32_t)dst[2] * inv + 127U) / 255U;
+    uint32_t a = sa + ((uint32_t)dst[3] * inv + 127U) / 255U;
+    dst[0] = (uint8_t)(b > 255U ? 255U : b);
+    dst[1] = (uint8_t)(g > 255U ? 255U : g);
+    dst[2] = (uint8_t)(r > 255U ? 255U : r);
+    dst[3] = (uint8_t)(a > 255U ? 255U : a);
+}
+
+#ifndef SYLPHIRA_FFI_STANDALONE
+static void sh_blit_framed_mem(
+    const uint8_t *src, uint32_t sw, uint32_t sh,
+    uint8_t *dst, uint32_t dw, uint32_t dh,
+    int32_t framing
+) {
+    memset(dst, 0, (size_t)dw * (size_t)dh * 4U);
+    uint32_t crop_x = 0U, crop_y = 0U, crop_w = sw, crop_h = sh;
+    if (framing == 1 || framing == 2) {
+        uint64_t vf_num = (framing == 2) ? 36ULL : 58ULL;
+        uint32_t ch = (uint32_t)(((uint64_t)sh * vf_num + 50ULL) / 100ULL);
+        if (ch < 1U) ch = 1U;
+        if (ch > sh) ch = sh;
+        uint32_t tw = (uint32_t)(((uint64_t)ch * (uint64_t)dw + ((uint64_t)dh / 2ULL)) / (uint64_t)dh);
+        if (tw < 1U) tw = 1U;
+        if (tw > sw) tw = sw;
+        crop_x = (sw - tw) / 2U;
+        crop_y = 0U;
+        crop_w = tw;
+        crop_h = ch;
+    }
+    uint32_t rw, rh;
+    if ((uint64_t)dw * (uint64_t)crop_h <= (uint64_t)dh * (uint64_t)crop_w) {
+        rw = dw;
+        rh = (uint32_t)(((uint64_t)crop_h * (uint64_t)dw + ((uint64_t)crop_w / 2ULL)) / (uint64_t)crop_w);
+    } else {
+        rh = dh;
+        rw = (uint32_t)(((uint64_t)crop_w * (uint64_t)dh + ((uint64_t)crop_h / 2ULL)) / (uint64_t)crop_h);
+    }
+    if (rw < 1U) rw = 1U;
+    if (rw > dw) rw = dw;
+    if (rh < 1U) rh = 1U;
+    if (rh > dh) rh = dh;
+    uint32_t left = (dw - rw) / 2U;
+    uint32_t top = (dh - rh) / 2U;
+    for (uint32_t y = 0U; y < rh; y++) {
+        uint32_t sy_i = crop_y + (uint32_t)(((uint64_t)y * (uint64_t)crop_h) / (uint64_t)rh);
+        for (uint32_t x = 0U; x < rw; x++) {
+            uint32_t sx_i = crop_x + (uint32_t)(((uint64_t)x * (uint64_t)crop_w) / (uint64_t)rw);
+            memcpy(
+                dst + (((size_t)(y + top) * (size_t)dw + (size_t)(x + left)) * 4U),
+                src + (((size_t)sy_i * (size_t)sw + (size_t)sx_i) * 4U),
+                4U
+            );
+        }
+    }
+}
+#endif
+
+/* --- PNG Peek + APNG Decoder (acTL / fcTL / fdAT) --- */
+
+static int sh_png_peek_mem(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    static const uint8_t expect[16] = {
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'
+    };
+    if (!data || len < 24U || memcmp(data, expect, 16U) != 0) return -1;
+    uint32_t w = sh_get_be32(data + 16U);
+    uint32_t h = sh_get_be32(data + 20U);
+    if (w == 0U || h == 0U || w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM) return -2;
+    *out_w = w;
+    *out_h = h;
+    return 0;
+}
+
+typedef struct {
+    int active;
+    uint32_t w, h, x_off, y_off;
+    uint16_t delay_num, delay_den;
+    uint8_t dispose_op, blend_op;
+} ShApngFctl;
+
+static int sh_apng_flush_frame(
+    ShAnimImg *out, uint8_t *canvas, uint8_t *prev_canvas,
+    const ShApngFctl *fctl, const uint8_t *zdata, size_t zlen,
+    uint8_t depth, uint8_t ctype, uint8_t interlace,
+    const uint8_t *plte, size_t plte_n, const uint8_t *trns, size_t trns_n,
+    size_t *total_bytes
+) {
+    if (!fctl->active || zlen == 0U) return 0;
+    uint32_t cw = out->w, ch = out->h;
+    if (fctl->w == 0U || fctl->h == 0U ||
+        fctl->x_off > cw || fctl->y_off > ch ||
+        fctl->w > cw - fctl->x_off || fctl->h > ch - fctl->y_off) {
+        return -1;
+    }
+    uint8_t *sub = sh_png_decode_raw_to_bgra(
+        zdata, zlen, fctl->w, fctl->h, depth, ctype, interlace, plte, plte_n, trns, trns_n, 1
+    );
+    if (!sub) return -1;
+
+    uint8_t disp = fctl->dispose_op;
+    if (out->nframes == 0U && disp == 2U) disp = 1U;
+    size_t cbytes = (size_t)cw * (size_t)ch * 4U;
+    if (disp == 2U) memcpy(prev_canvas, canvas, cbytes);
+
+    for (uint32_t y = 0U; y < fctl->h; y++) {
+        uint8_t *drow = canvas + (((size_t)(fctl->y_off + y) * (size_t)cw + (size_t)fctl->x_off) * 4U);
+        const uint8_t *srow = sub + ((size_t)y * (size_t)fctl->w * 4U);
+        if (fctl->blend_op == 0U) {
+            memcpy(drow, srow, (size_t)fctl->w * 4U);
+        } else {
+            for (uint32_t x = 0U; x < fctl->w; x++) {
+                sh_blend_over_premul(drow + (size_t)x * 4U, srow + (size_t)x * 4U);
+            }
+        }
+    }
+    free(sub);
+
+    uint8_t *snap = (uint8_t *)malloc(cbytes);
+    if (!snap) return -1;
+    memcpy(snap, canvas, cbytes);
+    uint32_t den = (fctl->delay_den == 0U) ? 100U : (uint32_t)fctl->delay_den;
+    uint32_t delay_ms = (uint32_t)(((uint64_t)fctl->delay_num * 1000ULL) / (uint64_t)den);
+    if (delay_ms == 0U) delay_ms = 10U;
+    if (sh_anim_push_frame(out, snap, delay_ms, total_bytes) != 0) return -1;
+
+    if (disp == 1U) {
+        for (uint32_t y = 0U; y < fctl->h; y++) {
+            uint8_t *drow = canvas + (((size_t)(fctl->y_off + y) * (size_t)cw + (size_t)fctl->x_off) * 4U);
+            memset(drow, 0, (size_t)fctl->w * 4U);
+        }
+    } else if (disp == 2U) {
+        memcpy(canvas, prev_canvas, cbytes);
+    }
+    return 0;
+}
+
+static int sh_apng_decode_mem(const uint8_t *data, size_t len, ShAnimImg *out) {
+    memset(out, 0, sizeof(*out));
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!data || len < 33U || memcmp(data, sig, 8U) != 0) return -1;
+
+    /* Check quickly for acTL chunk; if absent or <= 1 frame, decode as static PNG */
+    int has_actl = 0;
+    uint32_t actl_frames = 0U, actl_plays = 0U;
+    size_t scan = 8U;
+    while (scan + 12U <= len) {
+        uint32_t clen = sh_get_be32(data + scan);
+        if ((uint64_t)clen > (uint64_t)(len - scan - 12U)) return -1;
+        const uint8_t *ct = data + scan + 4U;
+        if (memcmp(ct, "acTL", 4U) == 0 && clen == 8U) {
+            actl_frames = sh_get_be32(data + scan + 8U);
+            actl_plays = sh_get_be32(data + scan + 12U);
+            if (actl_frames > 1U) has_actl = 1;
+            break;
+        }
+        if (memcmp(ct, "IEND", 4U) == 0) break;
+        scan += 12U + (size_t)clen;
+    }
+
+    if (!has_actl) {
+        uint32_t w = 0U, h = 0U;
+        uint8_t *bgra = sh_png_decode_mem(data, len, &w, &h, 1);
+        if (!bgra) return -1;
+        out->w = w;
+        out->h = h;
+        size_t total = 0U;
+        if (sh_anim_push_frame(out, bgra, 0U, &total) != 0) return -1;
+        return 0;
+    }
+
+    uint32_t w = 0U, h = 0U;
+    uint8_t depth = 0U, ctype = 0U, interlace = 0U;
+    int got_ihdr = 0, seen_idat = 0, fctl_before_idat = 0;
+    const uint8_t *plte = NULL; size_t plte_n = 0U;
+    const uint8_t *trns = NULL; size_t trns_n = 0U;
+    uint8_t *canvas = NULL, *prev_canvas = NULL;
+    uint8_t *zbuf = NULL; size_t zlen = 0U;
+    size_t total_bytes = 0U;
+    ShApngFctl fctl;
+    memset(&fctl, 0, sizeof(fctl));
+    out->loop_count = actl_plays;
+
+    size_t pos = 8U;
+    while (pos + 12U <= len) {
+        uint32_t clen = sh_get_be32(data + pos);
+        if ((uint64_t)clen > (uint64_t)(len - pos - 12U)) goto fail;
+        const uint8_t *ct = data + pos + 4U;
+        const uint8_t *cd = data + pos + 8U;
+        if (memcmp(ct, "IHDR", 4U) == 0 && clen == 13U) {
+            w = sh_get_be32(cd);
+            h = sh_get_be32(cd + 4U);
+            depth = cd[8]; ctype = cd[9]; interlace = cd[12];
+            if (cd[10] != 0 || cd[11] != 0 || w == 0U || h == 0U ||
+                w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM || interlace > 1U ||
+                (uint64_t)w * (uint64_t)h * 4ULL > SYL_MAX_TEX_BYTES) {
+                goto fail;
+            }
+            out->w = w; out->h = h;
+            size_t cbytes = (size_t)w * (size_t)h * 4U;
+            canvas = (uint8_t *)calloc(1U, cbytes);
+            prev_canvas = (uint8_t *)calloc(1U, cbytes);
+            if (!canvas || !prev_canvas) goto fail;
+            got_ihdr = 1;
+        } else if (memcmp(ct, "PLTE", 4U) == 0) {
+            if (clen % 3U != 0U) goto fail;
+            plte = cd; plte_n = clen;
+        } else if (memcmp(ct, "tRNS", 4U) == 0) {
+            trns = cd; trns_n = clen;
+        } else if (memcmp(ct, "fcTL", 4U) == 0 && clen == 26U) {
+            if (!got_ihdr) goto fail;
+            if (fctl.active && zlen > 0U) {
+                if (sh_apng_flush_frame(out, canvas, prev_canvas, &fctl, zbuf, zlen,
+                                        depth, ctype, interlace, plte, plte_n, trns, trns_n,
+                                        &total_bytes) != 0) {
+                    goto fail;
+                }
+                zlen = 0U;
+            }
+            if (!seen_idat) fctl_before_idat = 1;
+            fctl.active = 1;
+            fctl.w = sh_get_be32(cd + 4U);
+            fctl.h = sh_get_be32(cd + 8U);
+            fctl.x_off = sh_get_be32(cd + 12U);
+            fctl.y_off = sh_get_be32(cd + 16U);
+            fctl.delay_num = (uint16_t)(((uint16_t)cd[20] << 8) | (uint16_t)cd[21]);
+            fctl.delay_den = (uint16_t)(((uint16_t)cd[22] << 8) | (uint16_t)cd[23]);
+            fctl.dispose_op = cd[24];
+            fctl.blend_op = cd[25];
+            if (fctl.dispose_op > 2U || fctl.blend_op > 1U) goto fail;
+        } else if (memcmp(ct, "IDAT", 4U) == 0) {
+            seen_idat = 1;
+            if (fctl_before_idat && fctl.active && clen > 0U) {
+                if (zlen + (size_t)clen > SYL_MAX_TEX_BYTES) goto fail;
+                uint8_t *nz = (uint8_t *)realloc(zbuf, zlen + (size_t)clen);
+                if (!nz) goto fail;
+                memcpy(nz + zlen, cd, (size_t)clen);
+                zbuf = nz; zlen += (size_t)clen;
+            }
+        } else if (memcmp(ct, "fdAT", 4U) == 0 && clen >= 4U) {
+            if (!fctl.active) goto fail;
+            size_t dlen = (size_t)(clen - 4U);
+            if (dlen > 0U) {
+                if (zlen + dlen > SYL_MAX_TEX_BYTES) goto fail;
+                uint8_t *nz = (uint8_t *)realloc(zbuf, zlen + dlen);
+                if (!nz) goto fail;
+                memcpy(nz + zlen, cd + 4U, dlen);
+                zbuf = nz; zlen += dlen;
+            }
+        } else if (memcmp(ct, "IEND", 4U) == 0) {
+            break;
+        }
+        pos += 12U + (size_t)clen;
+    }
+
+    if (got_ihdr && fctl.active && zlen > 0U) {
+        if (sh_apng_flush_frame(out, canvas, prev_canvas, &fctl, zbuf, zlen,
+                                depth, ctype, interlace, plte, plte_n, trns, trns_n,
+                                &total_bytes) != 0) {
+            goto fail;
+        }
+    }
+    free(zbuf);
+    free(canvas);
+    free(prev_canvas);
+    if (out->nframes == 0U) {
+        sh_anim_free_contents(out);
+        return -1;
+    }
+    return 0;
+
+fail:
+    free(zbuf);
+    free(canvas);
+    free(prev_canvas);
+    sh_anim_free_contents(out);
+    return -1;
+}
+
+/* --- GIF87a / GIF89a Decoder (LZW, GCE transparency/delays, disposal 0..3) --- */
+
+static int sh_gif_peek_mem(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    if (!data || len < 10U) return -1;
+    if (memcmp(data, "GIF87a", 6U) != 0 && memcmp(data, "GIF89a", 6U) != 0) return -1;
+    uint32_t w = sh_get_le16(data + 6U);
+    uint32_t h = sh_get_le16(data + 8U);
+    if (w == 0U || h == 0U || w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM) return -2;
+    *out_w = w;
+    *out_h = h;
+    return 0;
+}
+
+static int sh_gif_skip_subblocks(const uint8_t *data, size_t len, size_t *pos) {
+    while (*pos < len) {
+        uint8_t n = data[(*pos)++];
+        if (n == 0U) return 0;
+        if ((size_t)n > len - *pos) return -1;
+        *pos += (size_t)n;
+    }
+    return -1;
+}
+
+static int sh_gif_decode_lzw(
+    const uint8_t *lzw, size_t lzw_len, uint8_t min_cs, uint8_t *out_px, size_t expected_px
+) {
+    if (min_cs < 1U || min_cs > 8U) return -1;
+    int clear_code = 1 << min_cs;
+    int eoi_code = clear_code + 1;
+    int code_size = (int)min_cs + 1;
+    int next_code = eoi_code + 1;
+    int code_mask = (1 << code_size) - 1;
+
+    int prefix[4096];
+    uint8_t suffix[4096];
+    uint8_t stack[4096];
+    for (int i = 0; i < 4096; i++) {
+        prefix[i] = -1;
+        suffix[i] = (uint8_t)(i < clear_code ? i : 0);
+    }
+
+    size_t pos = 0U, out_pos = 0U;
+    uint32_t bitbuf = 0U;
+    int bitcnt = 0;
+    int prev_code = -1;
+    uint8_t first_char = 0U;
+
+    while (out_pos < expected_px) {
+        while (bitcnt < code_size) {
+            if (pos >= lzw_len) return (out_pos > 0U) ? 0 : -1;
+            bitbuf |= ((uint32_t)lzw[pos++]) << bitcnt;
+            bitcnt += 8;
+        }
+        int code = (int)(bitbuf & (uint32_t)code_mask);
+        bitbuf >>= code_size;
+        bitcnt -= code_size;
+
+        if (code == clear_code) {
+            code_size = (int)min_cs + 1;
+            next_code = eoi_code + 1;
+            code_mask = (1 << code_size) - 1;
+            prev_code = -1;
+            continue;
+        }
+        if (code == eoi_code) break;
+
+        int sp = 0;
+        int cur = code;
+        if (prev_code < 0) {
+            if (code >= clear_code) return -1;
+            out_px[out_pos++] = (uint8_t)code;
+            prev_code = code;
+            first_char = (uint8_t)code;
+            continue;
+        }
+        if (cur == next_code) {
+            if (next_code >= 4096) return -1;
+            stack[sp++] = first_char;
+            cur = prev_code;
+        } else if (cur > next_code) {
+            return -1;
+        }
+        while (cur >= clear_code && sp < 4096) {
+            stack[sp++] = suffix[cur];
+            cur = prefix[cur];
+            if (cur < 0 || cur >= 4096) return -1;
+        }
+        if (sp >= 4096) return -1;
+        first_char = suffix[cur];
+        stack[sp++] = first_char;
+
+        while (sp > 0 && out_pos < expected_px) {
+            out_px[out_pos++] = stack[--sp];
+        }
+        if (next_code < 4096) {
+            prefix[next_code] = prev_code;
+            suffix[next_code] = first_char;
+            next_code++;
+            if (next_code >= (1 << code_size) && code_size < 12) {
+                code_size++;
+                code_mask = (1 << code_size) - 1;
+            }
+        }
+        prev_code = code;
+    }
+    return 0;
+}
+
+static int sh_gif_decode_mem(const uint8_t *data, size_t len, ShAnimImg *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t w = 0U, h = 0U;
+    if (sh_gif_peek_mem(data, len, &w, &h) != 0) return -1;
+    if (len < 13U || (uint64_t)w * (uint64_t)h * 4ULL > SYL_MAX_TEX_BYTES) return -1;
+
+    size_t pos = 10U;
+    uint8_t gpacked = data[pos++];
+    pos++; /* bg_idx */
+    pos++; /* pixel aspect */
+
+    const uint8_t *gct = NULL;
+    size_t gct_entries = 0U;
+    if (gpacked & 0x80U) {
+        gct_entries = (size_t)1U << ((gpacked & 7U) + 1U);
+        if (gct_entries * 3U > len - pos) return -1;
+        gct = data + pos;
+        pos += gct_entries * 3U;
+    }
+
+    size_t cbytes = (size_t)w * (size_t)h * 4U;
+    uint8_t *canvas = (uint8_t *)calloc(1U, cbytes);
+    uint8_t *prev_canvas = (uint8_t *)calloc(1U, cbytes);
+    if (!canvas || !prev_canvas) {
+        free(canvas);
+        free(prev_canvas);
+        return -1;
+    }
+    out->w = w;
+    out->h = h;
+    size_t total_bytes = 0U;
+
+    uint8_t disposal = 0U, trans_flag = 0U, trans_idx = 0U;
+    uint32_t delay_ms = 100U;
+
+    while (pos < len) {
+        uint8_t intro = data[pos++];
+        if (intro == 0x3BU) break; /* trailer */
+        if (intro == 0x21U) {
+            if (pos >= len) goto fail;
+            uint8_t label = data[pos++];
+            if (label == 0xF9U) {
+                if (pos >= len) goto fail;
+                uint8_t bsz = data[pos++];
+                if (bsz > len - pos) goto fail;
+                if (bsz >= 4U) {
+                    uint8_t gpk = data[pos];
+                    disposal = (uint8_t)((gpk >> 2) & 7U);
+                    trans_flag = (uint8_t)(gpk & 1U);
+                    uint16_t dcs = sh_get_le16(data + pos + 1U);
+                    delay_ms = (dcs == 0U) ? 100U : (uint32_t)dcs * 10U;
+                    trans_idx = data[pos + 3U];
+                }
+                pos += bsz;
+                if (sh_gif_skip_subblocks(data, len, &pos) != 0) goto fail;
+            } else {
+                if (sh_gif_skip_subblocks(data, len, &pos) != 0) goto fail;
+            }
+        } else if (intro == 0x2CU) {
+            if (len - pos < 9U) goto fail;
+            uint32_t left = sh_get_le16(data + pos);
+            uint32_t top = sh_get_le16(data + pos + 2U);
+            uint32_t iw = sh_get_le16(data + pos + 4U);
+            uint32_t ih = sh_get_le16(data + pos + 6U);
+            uint8_t lpacked = data[pos + 8U];
+            pos += 9U;
+            if (iw == 0U || ih == 0U || iw > SYL_MAX_TEX_DIM || ih > SYL_MAX_TEX_DIM) goto fail;
+            if ((uint64_t)iw * (uint64_t)ih > (uint64_t)SYLPHIRA_MAX_SPRITE_PIXELS) goto fail;
+
+            const uint8_t *pal = gct;
+            size_t pal_entries = gct_entries;
+            if (lpacked & 0x80U) {
+                pal_entries = (size_t)1U << ((lpacked & 7U) + 1U);
+                if (pal_entries * 3U > len - pos) goto fail;
+                pal = data + pos;
+                pos += pal_entries * 3U;
+            }
+            if (!pal || pos >= len) goto fail;
+            uint8_t min_cs = data[pos++];
+
+            uint8_t *lzw = NULL;
+            size_t lzw_len = 0U, lzw_cap = 0U;
+            for (;;) {
+                if (pos >= len) { free(lzw); goto fail; }
+                uint8_t bsz = data[pos++];
+                if (bsz == 0U) break;
+                if ((size_t)bsz > len - pos) { free(lzw); goto fail; }
+                if (lzw_len + (size_t)bsz > 32U * 1024U * 1024U) { free(lzw); goto fail; }
+                if (lzw_len + (size_t)bsz > lzw_cap) {
+                    size_t ncap = lzw_cap ? lzw_cap * 2U : 4096U;
+                    while (ncap < lzw_len + (size_t)bsz) ncap *= 2U;
+                    uint8_t *nl = (uint8_t *)realloc(lzw, ncap);
+                    if (!nl) { free(lzw); goto fail; }
+                    lzw = nl; lzw_cap = ncap;
+                }
+                memcpy(lzw + lzw_len, data + pos, (size_t)bsz);
+                lzw_len += (size_t)bsz;
+                pos += (size_t)bsz;
+            }
+
+            size_t npx = (size_t)iw * (size_t)ih;
+            uint8_t *indices = (uint8_t *)calloc(1U, npx);
+            if (!indices) { free(lzw); goto fail; }
+            int lrc = sh_gif_decode_lzw(lzw, lzw_len, min_cs, indices, npx);
+            free(lzw);
+            if (lrc != 0) { free(indices); goto fail; }
+
+            if (disposal == 3U) memcpy(prev_canvas, canvas, cbytes);
+            int interlace = (lpacked & 0x40U) != 0U;
+            static const uint32_t pass_y0[4] = {0U, 4U, 2U, 1U};
+            static const uint32_t pass_dy[4] = {8U, 8U, 4U, 2U};
+
+            size_t src_row = 0U;
+            int npass = interlace ? 4 : 1;
+            for (int ps = 0; ps < npass; ps++) {
+                uint32_t ystart = interlace ? pass_y0[ps] : 0U;
+                uint32_t ystep = interlace ? pass_dy[ps] : 1U;
+                for (uint32_t iy = ystart; iy < ih; iy += ystep) {
+                    uint32_t cy = top + iy;
+                    if (cy < h && src_row < ih) {
+                        for (uint32_t ix = 0U; ix < iw; ix++) {
+                            uint32_t cx = left + ix;
+                            if (cx >= w) continue;
+                            uint8_t ci = indices[src_row * (size_t)iw + (size_t)ix];
+                            if (trans_flag && ci == trans_idx) continue;
+                            if ((size_t)ci >= pal_entries) continue;
+                            uint8_t *dst = canvas + ((size_t)cy * (size_t)w + (size_t)cx) * 4U;
+                            dst[0] = pal[(size_t)ci * 3U + 2U]; /* B */
+                            dst[1] = pal[(size_t)ci * 3U + 1U]; /* G */
+                            dst[2] = pal[(size_t)ci * 3U + 0U]; /* R */
+                            dst[3] = 255U;
+                        }
+                    }
+                    src_row++;
+                }
+            }
+            free(indices);
+
+            uint8_t *snap = (uint8_t *)malloc(cbytes);
+            if (!snap) goto fail;
+            memcpy(snap, canvas, cbytes);
+            if (sh_anim_push_frame(out, snap, delay_ms, &total_bytes) != 0) goto fail;
+
+            if (disposal == 2U) {
+                for (uint32_t iy = 0U; iy < ih; iy++) {
+                    uint32_t cy = top + iy;
+                    if (cy >= h) break;
+                    uint32_t x0 = left;
+                    if (x0 >= w) continue;
+                    uint32_t cw_clip = (iw > w - x0) ? (w - x0) : iw;
+                    memset(canvas + ((size_t)cy * (size_t)w + (size_t)x0) * 4U, 0, (size_t)cw_clip * 4U);
+                }
+            } else if (disposal == 3U) {
+                memcpy(canvas, prev_canvas, cbytes);
+            }
+            disposal = 0U;
+            trans_flag = 0U;
+            trans_idx = 0U;
+            delay_ms = 100U;
+        } else {
+            goto fail;
+        }
+    }
+
+    free(canvas);
+    free(prev_canvas);
+    if (out->nframes == 0U) {
+        sh_anim_free_contents(out);
+        return -1;
+    }
+    return 0;
+
+fail:
+    free(canvas);
+    free(prev_canvas);
+    sh_anim_free_contents(out);
+    return -1;
+}
+
+/* --- WebP VP8L Lossless Decoder (rejects lossy VP8 cleanly) --- */
+
+static int sh_webp_find_vp8l(
+    const uint8_t *data, size_t len, const uint8_t **out_chunk, size_t *out_len,
+    uint32_t *out_w, uint32_t *out_h
+) {
+    if (!data || len < 12U) return -1;
+    if (memcmp(data, "RIFF", 4U) != 0 || memcmp(data + 8U, "WEBP", 4U) != 0) return -1;
+    size_t pos = 12U;
+    int found = 0;
+    while (pos + 8U <= len) {
+        const uint8_t *tag = data + pos;
+        uint32_t csz = sh_get_le32(data + pos + 4U);
+        size_t padded = (size_t)csz + ((size_t)csz & 1U);
+        if (pos + 8U + (size_t)csz > len) return -1;
+        if (memcmp(tag, "VP8 ", 4U) == 0) {
+            return -1; /* Lossy VP8 intentionally rejected */
+        }
+        if (memcmp(tag, "VP8L", 4U) == 0) {
+            if (csz < 5U || data[pos + 8U] != 0x2FU) return -1;
+            uint32_t bits = sh_get_le32(data + pos + 9U);
+            uint32_t w = (bits & 0x3FFFU) + 1U;
+            uint32_t h = ((bits >> 14) & 0x3FFFU) + 1U;
+            uint32_t ver = (bits >> 29) & 7U;
+            if (ver != 0U) return -1;
+            if (w == 0U || h == 0U || w > SYL_MAX_TEX_DIM || h > SYL_MAX_TEX_DIM) return -2;
+            if (out_chunk) *out_chunk = data + pos + 8U;
+            if (out_len) *out_len = (size_t)csz;
+            if (out_w) *out_w = w;
+            if (out_h) *out_h = h;
+            found = 1;
+            break;
+        }
+        if (padded > len - (pos + 8U)) break;
+        pos += 8U + padded;
+    }
+    return found ? 0 : -1;
+}
+
+typedef struct {
+    const uint8_t *src;
+    size_t len;
+    size_t pos;
+    uint64_t val;
+    int bits;
+    int err;
+} ShLBit;
+
+static void sh_lbit_fill(ShLBit *br) {
+    while (br->bits <= 56 && br->pos < br->len) {
+        br->val |= ((uint64_t)br->src[br->pos++]) << br->bits;
+        br->bits += 8;
+    }
+}
+
+static uint32_t sh_lbit_read(ShLBit *br, int n) {
+    if (n == 0) return 0U;
+    sh_lbit_fill(br);
+    if (br->bits < n) {
+        br->err = 1;
+        return 0U;
+    }
+    uint32_t mask = (n == 32) ? 0xFFFFFFFFU : ((1U << n) - 1U);
+    uint32_t out = (uint32_t)(br->val & (uint64_t)mask);
+    br->val >>= n;
+    br->bits -= n;
+    return out;
+}
+
+typedef struct {
+    int left;
+    int right;
+    int sym;
+} ShHTNode;
+
+typedef struct {
+    ShHTNode *nodes;
+    int count;
+    int cap;
+    int single_sym;
+    int is_single;
+} ShHTree;
+
+static void sh_htree_free(ShHTree *t) {
+    free(t->nodes);
+    memset(t, 0, sizeof(*t));
+}
+
+static int sh_htree_add_node(ShHTree *t) {
+    if (t->count >= t->cap) {
+        int ncap = t->cap ? t->cap * 2 : 64;
+        ShHTNode *nn = (ShHTNode *)realloc(t->nodes, (size_t)ncap * sizeof(ShHTNode));
+        if (!nn) return -1;
+        t->nodes = nn;
+        t->cap = ncap;
+    }
+    int id = t->count++;
+    t->nodes[id].left = -1;
+    t->nodes[id].right = -1;
+    t->nodes[id].sym = -1;
+    return id;
+}
+
+static int sh_htree_build(ShHTree *t, const int *lengths, int alpha_size) {
+    memset(t, 0, sizeof(*t));
+    int count[16];
+    memset(count, 0, sizeof(count));
+    int nonzero = 0, last_nz = 0, max_len = 0;
+    for (int i = 0; i < alpha_size; i++) {
+        int l = lengths[i];
+        if (l < 0 || l > 15) return -1;
+        if (l > 0) {
+            count[l]++;
+            nonzero++;
+            last_nz = i;
+            if (l > max_len) max_len = l;
+        }
+    }
+    if (nonzero == 0) return -1;
+    if (nonzero == 1) {
+        t->is_single = 1;
+        t->single_sym = last_nz;
+        return 0;
+    }
+    if (sh_htree_add_node(t) < 0) return -1;
+
+    uint32_t next_code[16];
+    uint32_t code = 0U;
+    next_code[0] = 0U;
+    for (int bits = 1; bits <= max_len; bits++) {
+        code = (code + (uint32_t)count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    for (int sym = 0; sym < alpha_size; sym++) {
+        int l = lengths[sym];
+        if (l == 0) continue;
+        uint32_t c = next_code[l]++;
+        if (c >= (1U << l)) { sh_htree_free(t); return -1; }
+        int cur = 0;
+        for (int b = l - 1; b >= 0; b--) {
+            int bit = (int)((c >> b) & 1U);
+            int nxt = bit ? t->nodes[cur].right : t->nodes[cur].left;
+            if (nxt < 0) {
+                nxt = sh_htree_add_node(t);
+                if (nxt < 0) { sh_htree_free(t); return -1; }
+                if (bit) t->nodes[cur].right = nxt;
+                else t->nodes[cur].left = nxt;
+            }
+            cur = nxt;
+        }
+        t->nodes[cur].sym = sym;
+    }
+    return 0;
+}
+
+static int sh_htree_read(ShLBit *br, const ShHTree *t) {
+    if (t->is_single) return t->single_sym;
+    if (!t->nodes) { br->err = 1; return 0; }
+    int cur = 0;
+    while (cur >= 0) {
+        if (t->nodes[cur].sym >= 0) return t->nodes[cur].sym;
+        uint32_t bit = sh_lbit_read(br, 1);
+        if (br->err) return 0;
+        cur = bit ? t->nodes[cur].right : t->nodes[cur].left;
+    }
+    br->err = 1;
+    return 0;
+}
+
+static int sh_vp8l_read_huffman_code(ShLBit *br, int alpha_size, ShHTree *out) {
+    memset(out, 0, sizeof(*out));
+    int *lengths = (int *)calloc((size_t)alpha_size, sizeof(int));
+    if (!lengths) return -1;
+    uint32_t simple = sh_lbit_read(br, 1);
+    if (br->err) { free(lengths); return -1; }
+    if (simple) {
+        int num_syms = (int)sh_lbit_read(br, 1) + 1;
+        int is_first_8 = (int)sh_lbit_read(br, 1);
+        int sym0 = (int)sh_lbit_read(br, is_first_8 ? 8 : 1);
+        if (br->err || sym0 >= alpha_size) { free(lengths); return -1; }
+        lengths[sym0] = 1;
+        if (num_syms == 2) {
+            int sym1 = (int)sh_lbit_read(br, 8);
+            if (br->err || sym1 >= alpha_size) { free(lengths); return -1; }
+            lengths[sym1] = 1;
+        }
+        int rc = sh_htree_build(out, lengths, alpha_size);
+        free(lengths);
+        return rc;
+    }
+    static const int cl_order[19] = {
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    };
+    int cl_lens[19];
+    memset(cl_lens, 0, sizeof(cl_lens));
+    int num_cl = (int)sh_lbit_read(br, 4) + 4;
+    if (br->err || num_cl > 19) { free(lengths); return -1; }
+    for (int i = 0; i < num_cl; i++) {
+        cl_lens[cl_order[i]] = (int)sh_lbit_read(br, 3);
+    }
+    ShHTree cl_tree;
+    if (br->err || sh_htree_build(&cl_tree, cl_lens, 19) != 0) {
+        free(lengths);
+        return -1;
+    }
+    int max_sym = alpha_size;
+    if (sh_lbit_read(br, 1)) {
+        int lbits = 2 + 2 * (int)sh_lbit_read(br, 3);
+        max_sym = 2 + (int)sh_lbit_read(br, lbits);
+        if (br->err || max_sym > alpha_size) {
+            sh_htree_free(&cl_tree);
+            free(lengths);
+            return -1;
+        }
+    }
+    int sym = 0, prev_len = 8;
+    while (sym < alpha_size && max_sym > 0) {
+        int code = sh_htree_read(br, &cl_tree);
+        if (br->err) break;
+        max_sym--;
+        if (code < 16) {
+            lengths[sym++] = code;
+            if (code != 0) prev_len = code;
+        } else {
+            int val = (code == 16) ? prev_len : 0;
+            int rep = (code == 16) ? (3 + (int)sh_lbit_read(br, 2))
+                    : (code == 17) ? (3 + (int)sh_lbit_read(br, 3))
+                                   : (11 + (int)sh_lbit_read(br, 7));
+            if (br->err || sym + rep > alpha_size) {
+                sh_htree_free(&cl_tree);
+                free(lengths);
+                return -1;
+            }
+            for (int r = 0; r < rep; r++) lengths[sym++] = val;
+        }
+    }
+    sh_htree_free(&cl_tree);
+    int rc = br->err ? -1 : sh_htree_build(out, lengths, alpha_size);
+    free(lengths);
+    return rc;
+}
+
+static uint32_t sh_vp8l_add_px(uint32_t a, uint32_t b) {
+    uint32_t al = ((a >> 24) + (b >> 24)) & 0xFFU;
+    uint32_t r = ((a >> 16) + (b >> 16)) & 0xFFU;
+    uint32_t g = ((a >> 8) + (b >> 8)) & 0xFFU;
+    uint32_t bl = (a + b) & 0xFFU;
+    return (al << 24) | (r << 16) | (g << 8) | bl;
+}
+
+static int sh_vp8l_avg2(int a, int b) { return (a + b) / 2; }
+
+static uint32_t sh_vp8l_avg2_px(uint32_t a, uint32_t b) {
+    uint32_t al = (((a >> 24) & 0xFFU) + ((b >> 24) & 0xFFU)) >> 1;
+    uint32_t r = (((a >> 16) & 0xFFU) + ((b >> 16) & 0xFFU)) >> 1;
+    uint32_t g = (((a >> 8) & 0xFFU) + ((b >> 8) & 0xFFU)) >> 1;
+    uint32_t bl = ((a & 0xFFU) + (b & 0xFFU)) >> 1;
+    return (al << 24) | (r << 16) | (g << 8) | bl;
+}
+
+static uint32_t sh_vp8l_clamp_add_sub(uint32_t a, uint32_t b, uint32_t c) {
+    int out[4];
+    for (int i = 0; i < 4; i++) {
+        int shift = i * 8;
+        int va = (int)((a >> shift) & 0xFFU);
+        int vb = (int)((b >> shift) & 0xFFU);
+        int vc = (int)((c >> shift) & 0xFFU);
+        int v = va + vb - vc;
+        out[i] = (v < 0) ? 0 : (v > 255) ? 255 : v;
+    }
+    return ((uint32_t)out[3] << 24) | ((uint32_t)out[2] << 16) | ((uint32_t)out[1] << 8) | (uint32_t)out[0];
+}
+
+static uint32_t sh_vp8l_clamp_add_sub_half(uint32_t a, uint32_t b) {
+    int out[4];
+    for (int i = 0; i < 4; i++) {
+        int shift = i * 8;
+        int va = (int)((a >> shift) & 0xFFU);
+        int vb = (int)((b >> shift) & 0xFFU);
+        int v = va + (va - vb) / 2;
+        out[i] = (v < 0) ? 0 : (v > 255) ? 255 : v;
+    }
+    return ((uint32_t)out[3] << 24) | ((uint32_t)out[2] << 16) | ((uint32_t)out[1] << 8) | (uint32_t)out[0];
+}
+
+static uint32_t sh_vp8l_select_px(uint32_t a, uint32_t b, uint32_t c) {
+    int pa = 0, pb = 0;
+    for (int i = 0; i < 4; i++) {
+        int shift = i * 8;
+        int va = (int)((a >> shift) & 0xFFU);
+        int vb = (int)((b >> shift) & 0xFFU);
+        int vc = (int)((c >> shift) & 0xFFU);
+        int da = vb - vc; if (da < 0) da = -da;
+        int db = va - vc; if (db < 0) db = -db;
+        pa += da;
+        pb += db;
+    }
+    return (pa <= pb) ? a : b;
+}
+
+static int8_t sh_vp8l_color_delta(uint8_t t, uint8_t c) {
+    int prod = (int)(int8_t)t * (int)(int8_t)c;
+    return (int8_t)(prod >> 5);
+}
+
+typedef struct {
+    int type;
+    uint32_t bits;
+    uint32_t xsize;
+    uint32_t ysize;
+    uint32_t *data;
+} ShVp8lTransform;
+
+static uint32_t sh_vp8l_sub_size(uint32_t size, uint32_t bits) {
+    return (size + (1U << bits) - 1U) >> bits;
+}
+
+static uint32_t sh_vp8l_prefix_val(ShLBit *br, int prefix_code) {
+    if (prefix_code < 4) return (uint32_t)(prefix_code + 1);
+    int extra = (prefix_code - 2) >> 1;
+    uint32_t offset = (uint32_t)(2 + (prefix_code & 1)) << extra;
+    return offset + sh_lbit_read(br, extra) + 1U;
+}
+
+static int sh_vp8l_distance_to_offset(int dist_code, uint32_t xsize) {
+    static const int8_t dmap[120][2] = {
+        {0,1},{1,0},{1,1},{-1,1},{0,2},{2,0},{1,2},{-1,2},{2,1},{-2,1},{2,2},{-2,2},
+        {0,3},{3,0},{1,3},{-1,3},{3,1},{-3,1},{2,3},{-2,3},{3,2},{-3,2},{0,4},{4,0},
+        {1,4},{-1,4},{4,1},{-4,1},{3,3},{-3,3},{2,4},{-2,4},{4,2},{-4,2},{0,5},{3,4},
+        {-3,4},{4,3},{-4,3},{5,0},{1,5},{-1,5},{5,1},{-5,1},{2,5},{-2,5},{5,2},{-5,2},
+        {4,4},{-4,4},{3,5},{-3,5},{5,3},{-5,3},{0,6},{6,0},{1,6},{-1,6},{6,1},{-6,1},
+        {2,6},{-2,6},{6,2},{-6,2},{4,5},{-4,5},{5,4},{-5,4},{3,6},{-3,6},{6,3},{-6,3},
+        {0,7},{7,0},{1,7},{-1,7},{5,5},{-5,5},{7,1},{-7,1},{4,6},{-4,6},{6,4},{-6,4},
+        {2,7},{-2,7},{7,2},{-7,2},{3,7},{-3,7},{7,3},{-7,3},{5,6},{-5,6},{6,5},{-6,5},
+        {8,0},{4,7},{-4,7},{7,4},{-7,4},{8,1},{8,2},{6,6},{-6,6},{8,3},{5,7},{-5,7},
+        {7,5},{-7,5},{8,4},{6,7},{-6,7},{7,6},{-7,6},{8,5},{7,7},{-7,7},{8,6},{8,7}
+    };
+    if (dist_code > 120) return dist_code - 120;
+    int xi = dmap[dist_code - 1][0];
+    int yi = dmap[dist_code - 1][1];
+    int off = xi + yi * (int)xsize;
+    return (off < 1) ? 1 : off;
+}
+
+static uint32_t *sh_vp8l_decode_image_data(
+    ShLBit *br, uint32_t w, uint32_t h, int top_level
+) {
+    ShVp8lTransform tr[4];
+    memset(tr, 0, sizeof(tr));
+    int ntr = 0;
+    uint32_t cur_w = w;
+    uint32_t *cache = NULL;
+    uint32_t *huff_img = NULL;
+
+    if (top_level) {
+        int seen_mask = 0;
+        while (sh_lbit_read(br, 1)) {
+            if (br->err || ntr >= 4) goto fail;
+            int ttype = (int)sh_lbit_read(br, 2);
+            if (br->err || (seen_mask & (1 << ttype))) goto fail;
+            seen_mask |= (1 << ttype);
+            tr[ntr].type = ttype;
+            if (ttype == 0 || ttype == 1) {
+                tr[ntr].bits = sh_lbit_read(br, 3) + 2U;
+                tr[ntr].xsize = sh_vp8l_sub_size(cur_w, tr[ntr].bits);
+                tr[ntr].ysize = sh_vp8l_sub_size(h, tr[ntr].bits);
+                tr[ntr].data = sh_vp8l_decode_image_data(br, tr[ntr].xsize, tr[ntr].ysize, 0);
+                if (!tr[ntr].data) goto fail;
+            } else if (ttype == 3) {
+                uint32_t pal_sz = sh_lbit_read(br, 8) + 1U;
+                tr[ntr].xsize = pal_sz;
+                tr[ntr].ysize = 1U;
+                tr[ntr].data = sh_vp8l_decode_image_data(br, pal_sz, 1U, 0);
+                if (!tr[ntr].data) goto fail;
+                for (uint32_t i = 1U; i < pal_sz; i++) {
+                    tr[ntr].data[i] = sh_vp8l_add_px(tr[ntr].data[i], tr[ntr].data[i - 1U]);
+                }
+                tr[ntr].bits = (pal_sz <= 2U) ? 3U : (pal_sz <= 4U) ? 2U : (pal_sz <= 16U) ? 1U : 0U;
+                cur_w = sh_vp8l_sub_size(cur_w, tr[ntr].bits);
+            }
+            ntr++;
+        }
+    }
+
+    int cc_bits = 0;
+    int cache_size = 0;
+    if (sh_lbit_read(br, 1)) {
+        cc_bits = (int)sh_lbit_read(br, 4);
+        if (br->err || cc_bits < 1 || cc_bits > 11) goto fail;
+        cache_size = 1 << cc_bits;
+        cache = (uint32_t *)calloc((size_t)cache_size, sizeof(uint32_t));
+        if (!cache) goto fail;
+    }
+
+    uint32_t huff_bits = 0U, huff_xsize = 1U;
+    int num_groups = 1;
+    if (top_level && sh_lbit_read(br, 1)) {
+        huff_bits = sh_lbit_read(br, 3) + 2U;
+        huff_xsize = sh_vp8l_sub_size(cur_w, huff_bits);
+        uint32_t huff_ysize = sh_vp8l_sub_size(h, huff_bits);
+        huff_img = sh_vp8l_decode_image_data(br, huff_xsize, huff_ysize, 0);
+        if (!huff_img) goto fail;
+        int max_g = 0;
+        for (size_t i = 0U; i < (size_t)huff_xsize * (size_t)huff_ysize; i++) {
+            int g = (int)((huff_img[i] >> 8) & 0xFFFFU);
+            if (g > max_g) max_g = g;
+        }
+        num_groups = max_g + 1;
+    }
+
+    ShHTree *groups = (ShHTree *)calloc((size_t)num_groups * 5U, sizeof(ShHTree));
+    if (!groups) goto fail;
+    for (int g = 0; g < num_groups; g++) {
+        int sizes[5] = { 256 + 24 + cache_size, 256, 256, 256, 40 };
+        for (int k = 0; k < 5; k++) {
+            if (sh_vp8l_read_huffman_code(br, sizes[k], &groups[g * 5 + k]) != 0) {
+                for (int j = 0; j < num_groups * 5; j++) sh_htree_free(&groups[j]);
+                free(groups);
+                goto fail;
+            }
+        }
+    }
+
+    size_t npx = (size_t)cur_w * (size_t)h;
+    uint32_t *pixels = (uint32_t *)calloc(npx, sizeof(uint32_t));
+    if (!pixels) {
+        for (int j = 0; j < num_groups * 5; j++) sh_htree_free(&groups[j]);
+        free(groups);
+        goto fail;
+    }
+
+    uint32_t mask = huff_img ? ((1U << huff_bits) - 1U) : 0U;
+    size_t i = 0U;
+    uint32_t x = 0U, y = 0U;
+    while (i < npx) {
+        int gid = 0;
+        if (huff_img) {
+            uint32_t hy = y >> huff_bits;
+            uint32_t hx = x >> huff_bits;
+            gid = (int)((huff_img[(size_t)hy * (size_t)huff_xsize + (size_t)hx] >> 8) & 0xFFFFU);
+        }
+        (void)mask;
+        ShHTree *hg = &groups[gid * 5];
+        int sym = sh_htree_read(br, &hg[0]);
+        if (br->err) break;
+        if (sym < 256) {
+            uint32_t r = (uint32_t)sh_htree_read(br, &hg[1]) & 0xFFU;
+            uint32_t b = (uint32_t)sh_htree_read(br, &hg[2]) & 0xFFU;
+            uint32_t a = (uint32_t)sh_htree_read(br, &hg[3]) & 0xFFU;
+            if (br->err) break;
+            uint32_t px = (a << 24) | (r << 16) | ((uint32_t)sym << 8) | b;
+            pixels[i++] = px;
+            if (cache) cache[(0x1e35a7bdU * px) >> (32 - cc_bits)] = px;
+            if (++x == cur_w) { x = 0U; y++; }
+        } else if (sym < 280) {
+            uint32_t copy_len = sh_vp8l_prefix_val(br, sym - 256);
+            int dsym = sh_htree_read(br, &hg[4]);
+            if (br->err) break;
+            int dcode = (int)sh_vp8l_prefix_val(br, dsym);
+            int dist = sh_vp8l_distance_to_offset(dcode, cur_w);
+            if ((size_t)dist > i || i + (size_t)copy_len > npx) { br->err = 1; break; }
+            for (uint32_t c = 0U; c < copy_len; c++) {
+                uint32_t px = pixels[i - (size_t)dist];
+                pixels[i++] = px;
+                if (cache) cache[(0x1e35a7bdU * px) >> (32 - cc_bits)] = px;
+                if (++x == cur_w) { x = 0U; y++; }
+            }
+        } else {
+            int idx = sym - 280;
+            if (!cache || idx < 0 || idx >= cache_size) { br->err = 1; break; }
+            uint32_t px = cache[idx];
+            pixels[i++] = px;
+            if (cache) cache[(0x1e35a7bdU * px) >> (32 - cc_bits)] = px;
+            if (++x == cur_w) { x = 0U; y++; }
+        }
+    }
+
+    for (int j = 0; j < num_groups * 5; j++) sh_htree_free(&groups[j]);
+    free(groups);
+    free(cache);
+    free(huff_img);
+    if (br->err) {
+        free(pixels);
+        for (int t = 0; t < ntr; t++) free(tr[t].data);
+        return NULL;
+    }
+
+    /* Inverse transforms in reverse order */
+    uint32_t iw = cur_w;
+    for (int t = ntr - 1; t >= 0; t--) {
+        if (tr[t].type == 3) {
+            uint32_t *out_px = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+            if (!out_px) { free(pixels); for (int k = 0; k < ntr; k++) free(tr[k].data); return NULL; }
+            uint32_t bits = tr[t].bits;
+            uint32_t pmask = (bits == 0U) ? 0xFFU : ((1U << (8U >> bits)) - 1U);
+            uint32_t per = 1U << bits;
+            uint32_t sh_step = 8U >> bits;
+            uint32_t psize = tr[t].xsize;
+            for (uint32_t ry = 0U; ry < h; ry++) {
+                for (uint32_t rx = 0U; rx < w; rx++) {
+                    uint32_t packed = (pixels[(size_t)ry * (size_t)iw + (size_t)(rx >> bits)] >> 8) & 0xFFU;
+                    uint32_t idx = (bits == 0U) ? packed : ((packed >> ((rx & (per - 1U)) * sh_step)) & pmask);
+                    out_px[(size_t)ry * (size_t)w + (size_t)rx] = (idx < psize) ? tr[t].data[idx] : 0U;
+                }
+            }
+            free(pixels);
+            pixels = out_px;
+            iw = w;
+        } else if (tr[t].type == 2) {
+            for (size_t p = 0U; p < (size_t)iw * (size_t)h; p++) {
+                uint32_t px = pixels[p];
+                uint32_t g = (px >> 8) & 0xFFU;
+                uint32_t r = ((px >> 16) + g) & 0xFFU;
+                uint32_t b = (px + g) & 0xFFU;
+                pixels[p] = (px & 0xFF00FF00U) | (r << 16) | b;
+            }
+        } else if (tr[t].type == 1) {
+            uint32_t bshift = tr[t].bits;
+            for (uint32_t ry = 0U; ry < h; ry++) {
+                uint32_t ty = ry >> bshift;
+                for (uint32_t rx = 0U; rx < iw; rx++) {
+                    uint32_t tx = rx >> bshift;
+                    uint32_t mult = tr[t].data[(size_t)ty * (size_t)tr[t].xsize + (size_t)tx];
+                    uint8_t g_to_r = (uint8_t)(mult & 0xFFU);
+                    uint8_t g_to_b = (uint8_t)((mult >> 8) & 0xFFU);
+                    uint8_t r_to_b = (uint8_t)((mult >> 16) & 0xFFU);
+                    uint32_t px = pixels[(size_t)ry * (size_t)iw + (size_t)rx];
+                    uint8_t g = (uint8_t)((px >> 8) & 0xFFU);
+                    uint8_t r = (uint8_t)((px >> 16) & 0xFFU);
+                    uint8_t b = (uint8_t)(px & 0xFFU);
+                    r = (uint8_t)(r + sh_vp8l_color_delta(g_to_r, g));
+                    b = (uint8_t)(b + sh_vp8l_color_delta(g_to_b, g) + sh_vp8l_color_delta(r_to_b, r));
+                    pixels[(size_t)ry * (size_t)iw + (size_t)rx] = (px & 0xFF00FF00U) | ((uint32_t)r << 16) | (uint32_t)b;
+                }
+            }
+        } else if (tr[t].type == 0) {
+            uint32_t bshift = tr[t].bits;
+            for (uint32_t ry = 0U; ry < h; ry++) {
+                for (uint32_t rx = 0U; rx < iw; rx++) {
+                    uint32_t pred;
+                    if (ry == 0U && rx == 0U) {
+                        pred = 0xFF000000U;
+                    } else if (ry == 0U) {
+                        pred = pixels[rx - 1U];
+                    } else if (rx == 0U) {
+                        pred = pixels[(size_t)(ry - 1U) * (size_t)iw];
+                    } else {
+                        uint32_t ty = ry >> bshift, tx = rx >> bshift;
+                        int mode = (int)((tr[t].data[(size_t)ty * (size_t)tr[t].xsize + (size_t)tx] >> 8) & 0xFFU);
+                        uint32_t l = pixels[(size_t)ry * (size_t)iw + (size_t)(rx - 1U)];
+                        uint32_t top = pixels[(size_t)(ry - 1U) * (size_t)iw + (size_t)rx];
+                        uint32_t tl = pixels[(size_t)(ry - 1U) * (size_t)iw + (size_t)(rx - 1U)];
+                        uint32_t trp = (rx + 1U < iw) ? pixels[(size_t)(ry - 1U) * (size_t)iw + (size_t)(rx + 1U)]
+                                                      : pixels[(size_t)ry * (size_t)iw];
+                        switch (mode) {
+                            case 0: pred = 0xFF000000U; break;
+                            case 1: pred = l; break;
+                            case 2: pred = top; break;
+                            case 3: pred = trp; break;
+                            case 4: pred = tl; break;
+                            case 5: pred = sh_vp8l_avg2_px(sh_vp8l_avg2_px(l, trp), top); break;
+                            case 6: pred = sh_vp8l_avg2_px(l, tl); break;
+                            case 7: pred = sh_vp8l_avg2_px(l, top); break;
+                            case 8: pred = sh_vp8l_avg2_px(tl, top); break;
+                            case 9: pred = sh_vp8l_avg2_px(top, trp); break;
+                            case 10: pred = sh_vp8l_avg2_px(sh_vp8l_avg2_px(l, tl), sh_vp8l_avg2_px(top, trp)); break;
+                            case 11: pred = sh_vp8l_select_px(l, top, tl); break;
+                            case 12: pred = sh_vp8l_clamp_add_sub(l, top, tl); break;
+                            case 13: pred = sh_vp8l_clamp_add_sub_half(sh_vp8l_avg2_px(l, top), tl); break;
+                            default: pred = 0xFF000000U; break;
+                        }
+                    }
+                    pixels[(size_t)ry * (size_t)iw + (size_t)rx] =
+                        sh_vp8l_add_px(pixels[(size_t)ry * (size_t)iw + (size_t)rx], pred);
+                }
+            }
+        }
+        free(tr[t].data);
+        tr[t].data = NULL;
+    }
+    (void)sh_vp8l_avg2;
+    return pixels;
+
+fail:
+    free(cache);
+    free(huff_img);
+    for (int t = 0; t < 4; t++) free(tr[t].data);
+    return NULL;
+}
+
+static int sh_webp_vp8l_decode_mem(const uint8_t *data, size_t len, ShAnimImg *out) {
+    memset(out, 0, sizeof(*out));
+    const uint8_t *chunk = NULL;
+    size_t clen = 0U;
+    uint32_t w = 0U, h = 0U;
+    if (sh_webp_find_vp8l(data, len, &chunk, &clen, &w, &h) != 0 || clen < 5U) return -1;
+    if ((uint64_t)w * (uint64_t)h * 4ULL > SYL_MAX_TEX_BYTES) return -1;
+
+    ShLBit br;
+    memset(&br, 0, sizeof(br));
+    br.src = chunk + 5U;
+    br.len = clen - 5U;
+    uint32_t *argb = sh_vp8l_decode_image_data(&br, w, h, 1);
+    if (!argb) return -1;
+
+    size_t npx = (size_t)w * (size_t)h;
+    uint8_t *bgra = (uint8_t *)malloc(npx * 4U);
+    if (!bgra) { free(argb); return -1; }
+    for (size_t i = 0U; i < npx; i++) {
+        uint32_t p = argb[i];
+        uint8_t a = (uint8_t)((p >> 24) & 0xFFU);
+        uint8_t r = (uint8_t)((p >> 16) & 0xFFU);
+        uint8_t g = (uint8_t)((p >> 8) & 0xFFU);
+        uint8_t b = (uint8_t)(p & 0xFFU);
+        bgra[i * 4U + 0U] = sh_premul(b, a);
+        bgra[i * 4U + 1U] = sh_premul(g, a);
+        bgra[i * 4U + 2U] = sh_premul(r, a);
+        bgra[i * 4U + 3U] = a;
+    }
+    free(argb);
+    out->w = w;
+    out->h = h;
+    size_t total = 0U;
+    if (sh_anim_push_frame(out, bgra, 0U, &total) != 0) return -1;
+    return 0;
+}
+
+/* --- Unified Format Peek & Animated Decode Dispatcher --- */
+
+static int sh_img_peek_mem(const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    if (!data || len < 10U) return -1;
+    if (data[0] == 137U) return sh_png_peek_mem(data, len, out_w, out_h);
+    if (memcmp(data, "GIF", 3U) == 0) return sh_gif_peek_mem(data, len, out_w, out_h);
+    if (len >= 12U && memcmp(data, "RIFF", 4U) == 0 && memcmp(data + 8U, "WEBP", 4U) == 0) {
+        return sh_webp_find_vp8l(data, len, NULL, NULL, out_w, out_h);
+    }
+    return -1;
+}
+
+static int sh_img_peek_file_cstr(const char *path, uint32_t *out_w, uint32_t *out_h) {
+    if (!path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    uint8_t hdr[256];
+    size_t got = fread(hdr, 1U, sizeof(hdr), fp);
+    fclose(fp);
+    if (got < 10U) return -1;
+    if (got >= 12U && memcmp(hdr, "RIFF", 4U) == 0 && memcmp(hdr + 8U, "WEBP", 4U) == 0) {
+        int rc = sh_webp_find_vp8l(hdr, got, NULL, NULL, out_w, out_h);
+        if (rc == 0 || rc == -2) return rc;
+        size_t flen = 0U;
+        uint8_t *fb = sh_read_file_all_cstr(path, SYL_MAX_TEX_BYTES, &flen);
+        if (!fb) return -1;
+        rc = sh_webp_find_vp8l(fb, flen, NULL, NULL, out_w, out_h);
+        free(fb);
+        return rc;
+    }
+    return sh_img_peek_mem(hdr, got, out_w, out_h);
+}
+
+static int sh_anim_decode_mem(const uint8_t *data, size_t len, ShAnimImg *out) {
+    if (!data || len < 10U) return -1;
+    if (data[0] == 137U) return sh_apng_decode_mem(data, len, out);
+    if (memcmp(data, "GIF", 3U) == 0) return sh_gif_decode_mem(data, len, out);
+    if (len >= 12U && memcmp(data, "RIFF", 4U) == 0 && memcmp(data + 8U, "WEBP", 4U) == 0) {
+        return sh_webp_vp8l_decode_mem(data, len, out);
+    }
+    return -1;
+}
+
+static int sh_anim_decode_file_cstr(const char *path, ShAnimImg *out) {
+    size_t flen = 0U;
+    uint8_t *fb = sh_read_file_all_cstr(path, SYL_MAX_TEX_BYTES, &flen);
+    if (!fb) return -1;
+    int rc = sh_anim_decode_mem(fb, flen, out);
+    free(fb);
+    return rc;
+}
+
+#ifndef SYLPHIRA_FFI_STANDALONE
+
+typedef struct {
+    int in_use;
+    ShAnimImg img;
+} ShAnimSlot;
+
+static ShAnimSlot g_anim_slots[SYL_MAX_ANIMS];
+
+int32_t syl_img_peek_size(int32_t path_h, int32_t out_wh_h) {
+    if (out_wh_h <= 0 || r4_len(out_wh_h) < 8) return -1;
+    char *p = sh_dup_cstr(path_h, NULL);
+    if (!p) return -1;
+    uint32_t w = 0U, h = 0U;
+    int rc = sh_img_peek_file_cstr(p, &w, &h);
+    free(p);
+    if (rc != 0) return rc;
+    (void)r4_set32(out_wh_h, 0, (int32_t)w);
+    (void)r4_set32(out_wh_h, 1, (int32_t)h);
+    return 0;
+}
+
+int32_t syl_anim_open(int32_t path_h, int32_t out_wh_h) {
+    if (out_wh_h <= 0 || r4_len(out_wh_h) < 8) return 0;
+    int slot = -1;
+    for (int i = 0; i < SYL_MAX_ANIMS; i++) {
+        if (!g_anim_slots[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) return 0;
+    char *p = sh_dup_cstr(path_h, NULL);
+    if (!p) return 0;
+    memset(&g_anim_slots[slot].img, 0, sizeof(ShAnimImg));
+    int rc = sh_anim_decode_file_cstr(p, &g_anim_slots[slot].img);
+    free(p);
+    if (rc != 0 || g_anim_slots[slot].img.nframes == 0U) {
+        sh_anim_free_contents(&g_anim_slots[slot].img);
+        return 0;
+    }
+    g_anim_slots[slot].in_use = 1;
+    g_syl_live_scenes++;
+    (void)r4_set32(out_wh_h, 0, (int32_t)g_anim_slots[slot].img.w);
+    (void)r4_set32(out_wh_h, 1, (int32_t)g_anim_slots[slot].img.h);
+    return slot + 1;
+}
+
+int32_t syl_anim_free(int32_t aid) {
+    if (aid <= 0 || aid > SYL_MAX_ANIMS) return 0;
+    ShAnimSlot *s = &g_anim_slots[aid - 1];
+    if (!s->in_use) return 0;
+    sh_anim_free_contents(&s->img);
+    s->in_use = 0;
+    g_syl_live_scenes--;
+    return 0;
+}
+
+int32_t syl_anim_frame_count(int32_t aid) {
+    if (aid <= 0 || aid > SYL_MAX_ANIMS) return 0;
+    ShAnimSlot *s = &g_anim_slots[aid - 1];
+    if (!s->in_use) return 0;
+    return (int32_t)s->img.nframes;
+}
+
+int32_t syl_anim_frame_delay_ms(int32_t aid, int32_t idx) {
+    if (aid <= 0 || aid > SYL_MAX_ANIMS || idx < 0) return 0;
+    ShAnimSlot *s = &g_anim_slots[aid - 1];
+    if (!s->in_use || (uint32_t)idx >= s->img.nframes) return 0;
+    return (int32_t)s->img.frames[idx].delay_ms;
+}
+
+int32_t syl_anim_blit_framed(
+    int32_t aid, int32_t idx, int32_t dst_h, int32_t dw, int32_t dh, int32_t framing
+) {
+    if (aid <= 0 || aid > SYL_MAX_ANIMS || dst_h <= 0 || dw <= 0 || dh <= 0) return -1;
+    ShAnimSlot *s = &g_anim_slots[aid - 1];
+    if (!s->in_use || s->img.nframes == 0U) return -1;
+    uint32_t fi = (idx >= 0 && (uint32_t)idx < s->img.nframes) ? (uint32_t)idx : 0U;
+    size_t dneed = (size_t)dw * (size_t)dh * 4U;
+    if ((size_t)r4_len(dst_h) < dneed) return -1;
+    uint8_t *dst = (uint8_t *)malloc(dneed);
+    if (!dst) return -1;
+    sh_blit_framed_mem(
+        s->img.frames[fi].bgra, s->img.w, s->img.h, dst, (uint32_t)dw, (uint32_t)dh, framing
+    );
+    sh_write_bytes(dst_h, dst, dneed);
+    free(dst);
+    return 0;
+}
+
+/* Strictly gated on validated SYLPHIRA_CUBISM_CORE_PATH; never auto-loads untrusted binaries. */
+int32_t syl_cubism_probe(int32_t core_path_h, int32_t out_info_h) {
+    char *req = sh_dup_cstr(core_path_h, NULL);
+    uint32_t ver = 0U, moc_ver = 0U;
+    int rc = sh_cubism_probe_cstr(req, &ver, &moc_ver);
+    free(req);
+    if (out_info_h > 0 && r4_len(out_info_h) >= 8) {
+        (void)r4_set32(out_info_h, 0, (int32_t)ver);
+        (void)r4_set32(out_info_h, 1, (int32_t)moc_ver);
+    }
+    return (int32_t)rc;
 }
 
 int32_t syl_png_peek_size(int32_t path_h, int32_t out_wh_h) {
@@ -3008,3 +4657,302 @@ int32_t syl_l2d_render(int32_t lid, int32_t out_bgra_h, int32_t w, int32_t h, in
     free(buf);
     return 1;
 }
+
+#endif /* !SYLPHIRA_FFI_STANDALONE */
+
+#ifdef SYLPHIRA_FFI_STANDALONE
+
+#include "../../crates/sylphira-ffi/include/sylphira.h"
+
+#if defined(_MSC_VER)
+static __declspec(thread) char g_syl_ffi_err[512];
+#else
+static _Thread_local char g_syl_ffi_err[512];
+#endif
+
+static int32_t sh_ffi_fail(int32_t code, const char *msg) {
+    if (!msg) {
+        g_syl_ffi_err[0] = '\0';
+        return code;
+    }
+    size_t n = strlen(msg);
+    if (n >= sizeof(g_syl_ffi_err)) n = sizeof(g_syl_ffi_err) - 1U;
+    memcpy(g_syl_ffi_err, msg, n);
+    g_syl_ffi_err[n] = '\0';
+    return code;
+}
+
+static int32_t sh_ffi_failf2(int32_t code, const char *prefix, const char *detail) {
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "%s%s", prefix ? prefix : "", detail ? detail : "");
+    if (n < 0) buf[0] = '\0';
+    return sh_ffi_fail(code, buf);
+}
+
+static float sh_ffi_clamp_lip(float v, float lo, float hi) {
+    uint32_t bits = 0U;
+    memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7F800000U) == 0x7F800000U) {
+        if ((bits & 0x007FFFFFU) != 0U) return 0.0f; /* NaN -> 0 */
+        return (bits & 0x80000000U) ? lo : hi;       /* +/-Inf -> lo/hi */
+    }
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static char *sh_ffi_join_path(const char *dir, const char *name) {
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    int need_sep = (dl > 0U && dir[dl - 1U] != '/' && dir[dl - 1U] != '\\');
+    char *out = (char *)malloc(dl + (size_t)need_sep + nl + 1U);
+    if (!out) return NULL;
+    memcpy(out, dir, dl);
+    size_t pos = dl;
+    if (need_sep) out[pos++] = '/';
+    memcpy(out + pos, name, nl + 1U);
+    return out;
+}
+
+static const char *const g_syl_state_names[12] = {
+    "idle", "talking", "excited", "sad", "angry", "disgusted",
+    "thinking", "working", "waiting", "done", "dreaming", "listening"
+};
+
+struct SylphiraAvatar {
+    int is_static;
+    uint32_t caps;
+    uint32_t state;
+    int mouth_open;
+    uint32_t src_w;
+    uint32_t src_h;
+    ShAnimImg slots[24];
+    int has_slot[24];
+    const uint8_t *cur_pixels;
+};
+
+static const uint8_t *sh_ffi_active_pixels(const struct SylphiraAvatar *av) {
+    if (av->is_static) {
+        return (av->has_slot[0] && av->slots[0].nframes > 0U) ? av->slots[0].frames[0].bgra : NULL;
+    }
+    if (av->mouth_open) {
+        if (av->state != 0U && av->state != 1U && av->has_slot[12U + av->state]) {
+            return av->slots[12U + av->state].frames[0].bgra;
+        }
+        if (av->has_slot[1]) {
+            return av->slots[1].frames[0].bgra;
+        }
+    }
+    if (av->state < 12U && av->has_slot[av->state]) {
+        return av->slots[av->state].frames[0].bgra;
+    }
+    return av->has_slot[0] ? av->slots[0].frames[0].bgra : NULL;
+}
+
+static void sh_ffi_avatar_free_slots(struct SylphiraAvatar *av) {
+    for (int i = 0; i < 24; i++) {
+        if (av->has_slot[i]) {
+            sh_anim_free_contents(&av->slots[i]);
+            av->has_slot[i] = 0;
+        }
+    }
+}
+
+const char *sylphira_last_error(void) {
+    return g_syl_ffi_err;
+}
+
+int32_t sylphira_static_open(const char *path, struct SylphiraAvatar **out) {
+    if (!out) return sh_ffi_fail(SYLPHIRA_ERR_NULL, "out is null");
+    *out = NULL;
+    if (!path) return sh_ffi_fail(SYLPHIRA_ERR_NULL, "path is null");
+    if (!sh_is_valid_utf8(path)) return sh_ffi_fail(SYLPHIRA_ERR_UTF8, "path is not valid UTF-8");
+    if (!sh_path_is_file_cstr(path)) {
+        return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "failed to open avatar file: ", path);
+    }
+    uint32_t pw = 0U, ph = 0U;
+    int prc = sh_img_peek_file_cstr(path, &pw, &ph);
+    if (prc == -2) return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "image dimensions exceed budget: ", path);
+    if (prc != 0) return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "unsupported or invalid image: ", path);
+
+    ShAnimImg img;
+    memset(&img, 0, sizeof(img));
+    if (sh_anim_decode_file_cstr(path, &img) != 0 || img.nframes == 0U || !img.frames[0].bgra) {
+        sh_anim_free_contents(&img);
+        return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "failed to decode image: ", path);
+    }
+    struct SylphiraAvatar *av = (struct SylphiraAvatar *)calloc(1U, sizeof(*av));
+    if (!av) {
+        sh_anim_free_contents(&img);
+        return sh_ffi_fail(SYLPHIRA_ERR_LOAD, "out of memory");
+    }
+    av->is_static = 1;
+    av->caps = 0U;
+    av->state = 0U;
+    av->mouth_open = 0;
+    av->src_w = img.w;
+    av->src_h = img.h;
+    av->slots[0] = img;
+    av->has_slot[0] = 1;
+    av->cur_pixels = img.frames[0].bgra;
+    *out = av;
+    return SYLPHIRA_OK;
+}
+
+int32_t sylphira_sprite_open(const char *dir, struct SylphiraAvatar **out) {
+    if (!out) return sh_ffi_fail(SYLPHIRA_ERR_NULL, "out is null");
+    *out = NULL;
+    if (!dir) return sh_ffi_fail(SYLPHIRA_ERR_NULL, "dir is null");
+    if (!sh_is_valid_utf8(dir)) return sh_ffi_fail(SYLPHIRA_ERR_UTF8, "dir is not valid UTF-8");
+    if (!sh_path_is_dir_cstr(dir)) {
+        return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "sprite path is not a directory: ", dir);
+    }
+
+    char *idle_path = sh_ffi_join_path(dir, "idle.png");
+    if (!idle_path) return sh_ffi_fail(SYLPHIRA_ERR_LOAD, "out of memory");
+    if (!sh_path_is_file_cstr(idle_path)) {
+        free(idle_path);
+        return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "missing idle.png in ", dir);
+    }
+
+    struct SylphiraAvatar *av = (struct SylphiraAvatar *)calloc(1U, sizeof(*av));
+    if (!av) {
+        free(idle_path);
+        return sh_ffi_fail(SYLPHIRA_ERR_LOAD, "out of memory");
+    }
+
+    uint64_t total_px = 0ULL;
+    uint32_t pw = 0U, ph = 0U;
+    if (sh_img_peek_file_cstr(idle_path, &pw, &ph) != 0 ||
+        (uint64_t)pw * (uint64_t)ph > (uint64_t)SYLPHIRA_MAX_SPRITE_PIXELS) {
+        free(idle_path);
+        free(av);
+        return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "invalid idle.png in ", dir);
+    }
+    if (sh_anim_decode_file_cstr(idle_path, &av->slots[0]) != 0 || av->slots[0].nframes == 0U) {
+        free(idle_path);
+        sh_ffi_avatar_free_slots(av);
+        free(av);
+        return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "failed to decode idle.png in ", dir);
+    }
+    free(idle_path);
+    av->has_slot[0] = 1;
+    av->src_w = av->slots[0].w;
+    av->src_h = av->slots[0].h;
+    total_px += (uint64_t)av->src_w * (uint64_t)av->src_h;
+
+    int has_states = 0;
+    int has_lip = 0;
+    for (int st = 1; st < 12; st++) {
+        char fname[64];
+        snprintf(fname, sizeof(fname), "%s.png", g_syl_state_names[st]);
+        char *fp = sh_ffi_join_path(dir, fname);
+        if (!fp) { sh_ffi_avatar_free_slots(av); free(av); return sh_ffi_fail(SYLPHIRA_ERR_LOAD, "out of memory"); }
+        if (sh_path_is_file_cstr(fp)) {
+            uint32_t sw = 0U, sh = 0U;
+            if (sh_img_peek_file_cstr(fp, &sw, &sh) != 0 || sw != av->src_w || sh != av->src_h ||
+                total_px + (uint64_t)sw * (uint64_t)sh > (uint64_t)SYLPHIRA_MAX_SPRITE_PIXELS) {
+                free(fp);
+                sh_ffi_avatar_free_slots(av);
+                free(av);
+                return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "invalid or mismatched sprite: ", fname);
+            }
+            if (sh_anim_decode_file_cstr(fp, &av->slots[st]) != 0 || av->slots[st].nframes == 0U) {
+                free(fp);
+                sh_ffi_avatar_free_slots(av);
+                free(av);
+                return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "failed to decode sprite: ", fname);
+            }
+            av->has_slot[st] = 1;
+            total_px += (uint64_t)sw * (uint64_t)sh;
+            if (st == 1) has_lip = 1;
+            else has_states = 1;
+        }
+        free(fp);
+
+        if (st >= 2) {
+            snprintf(fname, sizeof(fname), "%s-talking.png", g_syl_state_names[st]);
+            fp = sh_ffi_join_path(dir, fname);
+            if (!fp) { sh_ffi_avatar_free_slots(av); free(av); return sh_ffi_fail(SYLPHIRA_ERR_LOAD, "out of memory"); }
+            if (sh_path_is_file_cstr(fp)) {
+                uint32_t sw = 0U, sh = 0U;
+                if (sh_img_peek_file_cstr(fp, &sw, &sh) != 0 || sw != av->src_w || sh != av->src_h ||
+                    total_px + (uint64_t)sw * (uint64_t)sh > (uint64_t)SYLPHIRA_MAX_SPRITE_PIXELS) {
+                    free(fp);
+                    sh_ffi_avatar_free_slots(av);
+                    free(av);
+                    return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "invalid or mismatched sprite: ", fname);
+                }
+                if (sh_anim_decode_file_cstr(fp, &av->slots[12 + st]) != 0 || av->slots[12 + st].nframes == 0U) {
+                    free(fp);
+                    sh_ffi_avatar_free_slots(av);
+                    free(av);
+                    return sh_ffi_failf2(SYLPHIRA_ERR_LOAD, "failed to decode sprite: ", fname);
+                }
+                av->has_slot[12 + st] = 1;
+                total_px += (uint64_t)sw * (uint64_t)sh;
+                has_states = 1;
+                has_lip = 1;
+            }
+            free(fp);
+        }
+    }
+
+    av->caps = (has_states ? SYLPHIRA_CAP_STATES : 0U) | (has_lip ? SYLPHIRA_CAP_LIP_SYNC : 0U);
+    av->cur_pixels = sh_ffi_active_pixels(av);
+    *out = av;
+    return SYLPHIRA_OK;
+}
+
+void sylphira_free(struct SylphiraAvatar *avatar) {
+    if (!avatar) return;
+    sh_ffi_avatar_free_slots(avatar);
+    free(avatar);
+}
+
+uint32_t sylphira_capabilities(const struct SylphiraAvatar *avatar) {
+    return avatar ? avatar->caps : 0U;
+}
+
+int32_t sylphira_set_state(struct SylphiraAvatar *avatar, uint32_t state) {
+    if (!avatar) return sh_ffi_fail(SYLPHIRA_ERR_NULL, "avatar is null");
+    if (state >= 12U) return sh_ffi_fail(SYLPHIRA_ERR_STATE, "unknown state");
+    if (avatar->is_static) return SYLPHIRA_OK;
+    const uint8_t *before = avatar->cur_pixels;
+    avatar->state = state;
+    avatar->cur_pixels = sh_ffi_active_pixels(avatar);
+    return (avatar->cur_pixels != before) ? 1 : 0;
+}
+
+int32_t sylphira_set_lip_sync(struct SylphiraAvatar *avatar, float open, float form) {
+    if (!avatar) return sh_ffi_fail(SYLPHIRA_ERR_NULL, "avatar is null");
+    float co = sh_ffi_clamp_lip(open, 0.0f, 1.0f);
+    float cf = sh_ffi_clamp_lip(form, -1.0f, 1.0f);
+    (void)cf;
+    if (avatar->is_static) return SYLPHIRA_OK;
+    const uint8_t *before = avatar->cur_pixels;
+    if (!avatar->mouth_open && co >= 0.30f) {
+        avatar->mouth_open = 1;
+    } else if (avatar->mouth_open && co <= 0.15f) {
+        avatar->mouth_open = 0;
+    }
+    avatar->cur_pixels = sh_ffi_active_pixels(avatar);
+    return (avatar->cur_pixels != before) ? 1 : 0;
+}
+
+const uint8_t *sylphira_frame(
+    const struct SylphiraAvatar *avatar,
+    uint32_t *width,
+    uint32_t *height
+) {
+    if (!avatar) {
+        (void)sh_ffi_fail(SYLPHIRA_ERR_NULL, "avatar is null");
+        return NULL;
+    }
+    if (width) *width = avatar->src_w;
+    if (height) *height = avatar->src_h;
+    return avatar->cur_pixels;
+}
+
+#endif /* SYLPHIRA_FFI_STANDALONE */
+

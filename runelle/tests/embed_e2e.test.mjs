@@ -605,3 +605,266 @@ test("zero-copy shm_ring BGRA delivery, error safety & 7-trial paired latency", 
   }
 });
 
+// Builds a 2-frame 2x1 GIF89a: frame 0 = red (delay 50 ms), frame 1 = blue (delay 50 ms)
+function makeAnimatedGif(filePath) {
+  // Pack 3-bit LZW codes LSB-first: [clear(4), c, c, eoi(5)]
+  function packLzw(c) {
+    const bits = [4, c, c, 5];
+    let val = 0;
+    for (let i = 0; i < bits.length; i++) val |= bits[i] << (i * 3);
+    return Buffer.from([2, val & 0xff, (val >> 8) & 0xff, 0]);
+  }
+  const buf = Buffer.concat([
+    Buffer.from("GIF89a", "ascii"),
+    Buffer.from([2, 0, 1, 0, 0x80, 0, 0]),
+    Buffer.from([255, 0, 0, 0, 0, 255]), // GCT: 0=red, 1=blue
+    // Frame 0: GCE delay=5cs (50ms), disposal=0, no transparency
+    Buffer.from([0x21, 0xf9, 4, 0, 5, 0, 0, 0]),
+    Buffer.from([0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2]),
+    packLzw(0),
+    // Frame 1: GCE delay=5cs (50ms), disposal=2, no transparency
+    Buffer.from([0x21, 0xf9, 4, 0x08, 5, 0, 0, 0]),
+    Buffer.from([0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0, 2]),
+    packLzw(1),
+    Buffer.from([0x3b]),
+  ]);
+  fs.writeFileSync(filePath, buf);
+}
+
+// Builds a 2-frame 2x1 APNG: frame 0 = green (50 ms), frame 1 = orange (50 ms)
+function makeAnimatedApng(filePath) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(2, 0); ihdr.writeUInt32BE(1, 4); ihdr[8] = 8; ihdr[9] = 6;
+  const actl = Buffer.alloc(8);
+  actl.writeUInt32BE(2, 0); actl.writeUInt32BE(0, 4);
+  function fctl(seq, num, den, disp, blend) {
+    const b = Buffer.alloc(26);
+    b.writeUInt32BE(seq, 0);
+    b.writeUInt32BE(2, 4); b.writeUInt32BE(1, 8);
+    b.writeUInt32BE(0, 12); b.writeUInt32BE(0, 16);
+    b.writeUInt16BE(num, 20); b.writeUInt16BE(den, 22);
+    b[24] = disp; b[25] = blend;
+    return b;
+  }
+  const f0Raw = Buffer.from([0, 0, 255, 0, 255, 0, 255, 0, 255]);
+  const f1Raw = Buffer.from([0, 255, 128, 0, 255, 255, 128, 0, 255]);
+  const f1Seq = Buffer.alloc(4);
+  f1Seq.writeUInt32BE(2, 0);
+  fs.writeFileSync(filePath, Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("acTL", actl),
+    pngChunk("fcTL", fctl(0, 50, 1000, 0, 0)),
+    pngChunk("IDAT", zlib.deflateSync(f0Raw)),
+    pngChunk("fcTL", fctl(1, 50, 1000, 0, 0)),
+    pngChunk("fdAT", Buffer.concat([f1Seq, zlib.deflateSync(f1Raw)])),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]));
+}
+
+// Builds a minimal spec-compliant 2x1 lossless WebP VP8L: RGBA(10, 200, 50, 255)
+function makeLosslessWebp(filePath) {
+  let acc = 0n, nbits = 0n;
+  const push = (v, n) => { acc |= BigInt(v) << nbits; nbits += BigInt(n); };
+  push(0, 1); // no transforms
+  push(0, 1); // no color cache
+  push(0, 1); // no meta huffman
+  // Simple 1-symbol Huffman codes: G=200, R=10, B=50, A=255, Dist=0
+  for (const sym of [200, 10, 50, 255]) {
+    push(1, 1); push(0, 1); push(1, 1); push(sym, 8);
+  }
+  push(1, 1); push(0, 1); push(0, 1); push(0, 1);
+  const blen = Number((nbits + 7n) / 8n);
+  const stream = Buffer.alloc(blen);
+  for (let i = 0; i < blen; i++) stream[i] = Number((acc >> BigInt(i * 8)) & 0xffn);
+  const vp8lHdr = Buffer.alloc(5);
+  vp8lHdr[0] = 0x2f;
+  vp8lHdr.writeUInt32LE(0x10000001, 1); // w=2, h=1, alpha=1, ver=0
+  const chunkData = Buffer.concat([vp8lHdr, stream]);
+  const pad = chunkData.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+  const riff = Buffer.alloc(12);
+  riff.write("RIFF", 0, "ascii");
+  riff.writeUInt32LE(4 + 8 + chunkData.length + pad.length, 4);
+  riff.write("WEBP", 8, "ascii");
+  const ch = Buffer.alloc(8);
+  ch.write("VP8L", 0, "ascii");
+  ch.writeUInt32LE(chunkData.length, 4);
+  fs.writeFileSync(filePath, Buffer.concat([riff, ch, chunkData, pad]));
+}
+
+test("animated GIF89a, animated APNG & WebP VP8L playback + lossy WebP rejection", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-anim-"));
+  try {
+    const gifPath = path.join(dir, "anim.gif");
+    const apngPath = path.join(dir, "anim.apng");
+    const webpPath = path.join(dir, "solid.webp");
+    const lossyPath = path.join(dir, "lossy.webp");
+    makeAnimatedGif(gifPath);
+    makeAnimatedApng(apngPath);
+    makeLosslessWebp(webpPath);
+    const lossy = Buffer.alloc(28);
+    lossy.write("RIFF", 0, "ascii"); lossy.writeUInt32LE(20, 4);
+    lossy.write("WEBP", 8, "ascii"); lossy.write("VP8 ", 12, "ascii");
+    lossy.writeUInt32LE(8, 16);
+    fs.writeFileSync(lossyPath, lossy);
+
+    // 1. GIF89a animation advances frame 0 (red) -> frame 1 (blue) -> frame 0 (red)
+    const pg = createSidecar();
+    try {
+      await pg.exchange({ type: "hello", version: 1 });
+      const og = await pg.exchange({ type: "open", version: 1, format: "sprite", modelPath: gifPath, width: 2, height: 1 });
+      assert.equal(og.header.ok, true);
+      assert.ok(og.header.nextFrameMs > 0, "GIF must report nextFrameMs > 0");
+      assert.deepEqual([...og.pixels.subarray(0, 4)], [0, 0, 255, 255]);
+      await sleep(70);
+      const u1 = await pg.exchange({ type: "update" });
+      assert.equal(u1.header.ok, true);
+      assert.ok(u1.header.nextFrameMs > 0);
+      assert.deepEqual([...u1.pixels.subarray(0, 4)], [255, 0, 0, 255]);
+      await sleep(70);
+      const u2 = await pg.exchange({ type: "update" });
+      assert.deepEqual([...u2.pixels.subarray(0, 4)], [0, 0, 255, 255]);
+      await pg.exchange({ type: "close" });
+      assert.equal((await pg.waitExit()).code, 0);
+    } finally { pg.kill(); }
+
+    // 2. APNG animation advances frame 0 (green) -> frame 1 (orange)
+    const pa = createSidecar();
+    try {
+      await pa.exchange({ type: "hello", version: 1 });
+      const oa = await pa.exchange({ type: "open", version: 1, format: "sprite", modelPath: apngPath, width: 2, height: 1 });
+      assert.equal(oa.header.ok, true);
+      assert.ok(oa.header.nextFrameMs > 0, "APNG must report nextFrameMs > 0");
+      assert.deepEqual([...oa.pixels.subarray(0, 4)], [0, 255, 0, 255]);
+      await sleep(70);
+      const u1 = await pa.exchange({ type: "update" });
+      assert.equal(u1.header.ok, true);
+      assert.deepEqual([...u1.pixels.subarray(0, 4)], [0, 128, 255, 255]);
+      assertPremulBgra(u1.pixels);
+      await pa.exchange({ type: "close" });
+      assert.equal((await pa.waitExit()).code, 0);
+    } finally { pa.kill(); }
+
+    // 3. WebP VP8L lossless decodes exact BGRA, lossy VP8 rejected cleanly without leaking path
+    const pw = createSidecar();
+    try {
+      await pw.exchange({ type: "hello", version: 1 });
+      const ow = await pw.exchange({ type: "open", version: 1, format: "sprite", modelPath: webpPath, width: 2, height: 1 });
+      assert.equal(ow.header.ok, true);
+      assert.deepEqual([...ow.pixels.subarray(0, 4)], [50, 200, 10, 255]);
+      assert.equal(ow.header.nextFrameMs, undefined);
+      await pw.exchange({ type: "close" });
+    } finally { pw.kill(); }
+
+    const pl = createSidecar();
+    try {
+      await pl.exchange({ type: "hello", version: 1 });
+      const ol = await pl.exchange({ type: "open", version: 1, format: "sprite", modelPath: lossyPath, width: 2, height: 1 });
+      assert.equal(ol.header.ok, false);
+      assert.equal(ol.header.error, "sprite_open_failed");
+      assert.equal(JSON.stringify(ol.header).includes(dir), false);
+      await pl.exchange({ type: "close" });
+    } finally { pl.kill(); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sylphira host standalone presenter headless frames, chroma key & PPM output", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-host-"));
+  try {
+    const outPpm = path.join(dir, "host_vrm.ppm");
+    const gifPath = path.join(dir, "anim.gif");
+    const gifPpm = path.join(dir, "host_gif.ppm");
+    makeAnimatedGif(gifPath);
+
+    // 1. Procedural VRM with OBS chroma key + window flags + cursor follow + CUDA IPC probe
+    const p1 = spawn(BIN, [
+      "host",
+      "--size", "128x128",
+      "--chroma-key", "0,255,0",
+      "--borderless",
+      "--always-on-top",
+      "--follow-cursor",
+      "--cuda-ipc",
+      "--headless-frames", "5",
+      "--out-ppm", outPpm,
+    ], { stdio: "pipe" });
+    const c1 = await new Promise((res) => p1.once("exit", res));
+    assert.equal(c1, 0);
+    const ppm = fs.readFileSync(outPpm);
+    const hdr = Buffer.from("P6\n128 128\n255\n", "ascii");
+    assert.deepEqual(ppm.subarray(0, hdr.length), hdr);
+    assert.equal(ppm.length, hdr.length + 128 * 128 * 3);
+    let sawBg = false, sawAvatar = false;
+    for (let i = hdr.length; i < ppm.length; i += 3) {
+      if (ppm[i] === 0 && ppm[i + 1] === 255 && ppm[i + 2] === 0) sawBg = true;
+      else sawAvatar = true;
+    }
+    assert.equal(sawBg, true, "host PPM must include chroma-key green background");
+    assert.equal(sawAvatar, true, "host PPM must include rendered avatar pixels");
+
+    // 2. Animated GIF sprite host presenter
+    const p2 = spawn(BIN, [
+      "host",
+      "--sprite", gifPath,
+      "--size", "64x64",
+      "--transparent",
+      "--headless-frames", "4",
+      "--out-ppm", gifPpm,
+    ], { stdio: "pipe" });
+    const c2 = await new Promise((res) => p2.once("exit", res));
+    assert.equal(c2, 0);
+    const gppm = fs.readFileSync(gifPpm);
+    const ghdr = Buffer.from("P6\n64 64\n255\n", "ascii");
+    assert.deepEqual(gppm.subarray(0, ghdr.length), ghdr);
+    assert.equal(gppm.length, ghdr.length + 64 * 64 * 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("opt-in Cubism Core dynamic dlopen/dlsym probe loads valid core cleanly", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-csm-"));
+  try {
+    const srcC = path.join(dir, "mock_csm.c");
+    const coreSo = path.join(dir, "liblive2dcubismcore.so");
+    const modelJson = path.join(dir, "probe.model3.json");
+    const marker = path.join(dir, "probed.txt");
+    fs.writeFileSync(
+      srcC,
+      `#include <stdint.h>
+#include <stdio.h>
+uint32_t csmGetVersion(void) {
+  FILE *fp = fopen(${JSON.stringify(marker)}, "w");
+  if (fp) { fputs("ok", fp); fclose(fp); }
+  return 0x05000001U;
+}
+uint32_t csmGetLatestMocVersion(void) { return 5U; }
+`
+    );
+    const cc = spawn("cc", ["-std=c11", "-O2", "-shared", "-fPIC", srcC, "-o", coreSo], { stdio: "ignore" });
+    assert.equal(await new Promise((res) => cc.once("exit", res)), 0);
+    fs.writeFileSync(modelJson, JSON.stringify({ Version: 3, FileReferences: { Moc: "probe.moc3" } }));
+
+    const p = createSidecar({ SYLPHIRA_CUBISM_CORE_PATH: coreSo });
+    try {
+      await p.exchange({ type: "hello", version: 1 });
+      const op = await p.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: modelJson, cubismCorePath: coreSo, width: 32, height: 32,
+      });
+      assert.equal(op.header.ok, true);
+      assert.equal(op.pixels.length, 32 * 32 * 4);
+      assertPremulBgra(op.pixels);
+      assert.equal(fs.readFileSync(marker, "utf8"), "ok", "csmGetVersion should have been invoked via validated dlopen/dlsym");
+      await p.exchange({ type: "close" });
+      assert.equal((await p.waitExit()).code, 0);
+    } finally { p.kill(); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+
