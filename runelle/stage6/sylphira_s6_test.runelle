@@ -1,0 +1,565 @@
+// Sylphira Runelle 2.0 (Stage-6c) Native Verification & Zero-Leak Test Suite
+// Imports springbone_s6.rmi, mtoon_s6.rmi, and lipsync_s6.rmi via separate compilation.
+program
+
+extern fn r6_alloc(bytes: u64) -> Handle
+extern fn r6_free(h: Handle) -> i64
+extern fn r6_vheap_live_handles() -> u64
+extern fn r6_vheap_live_bytes() -> u64
+extern fn r6_print_str(s: str) -> i64
+extern fn r6_print_i64(v: i64) -> i64
+extern fn r6_print_u64(v: u64) -> i64
+
+fn abs_d(v: f64) -> f64 {
+  return if v < 0.0 { -v } else { v }
+}
+
+fn near(a: f64, b: f64, eps: f64) -> Bool {
+  return abs_d(a - b) <= eps
+}
+
+// Local trait RigNode verification inside test unit (static dispatch, zero vtables).
+trait LocalRigNode {
+  fn weight_bias(self) -> f64
+}
+
+struct EarRigNode {
+  stiffness: f64,
+  length: f64,
+}
+
+impl LocalRigNode for EarRigNode {
+  fn weight_bias(self) -> f64 {
+    return self.stiffness * self.length
+  }
+}
+
+fn eval_local_rig<T: LocalRigNode>(n: T) -> f64 {
+  return n.weight_bias()
+}
+
+// Exhaustive match over imported enum Viseme from lipsync_s6.rmi.
+fn viseme_is_rounded(v: Viseme) -> i64 {
+  return match v {
+    Viseme::Sil => 0i64,
+    Viseme::Aa(_) => 0i64,
+    Viseme::Ih(_) => 0i64,
+    Viseme::Ou(_) => 1i64,
+    Viseme::Ee(_) => 0i64,
+    Viseme::Oh(_) => 1i64,
+  }
+}
+
+fn fill_square_wave(pcm_h: Handle, n: u64, half_period: u64, amp: f64) -> i64 {
+  tether pcm_h as p, nb {
+    let nf: u64 = nb / 8u64
+    let mut i: u64 = 0u64
+    let period: u64 = half_period * 2u64
+    while i < n {
+      let phase: u64 = i % period
+      let sample: f64 = if phase < half_period { amp } else { -amp }
+      ptr_setf64(p, i, nf, sample)
+      i = i + 1u64
+    }
+  }
+  return 0i64
+}
+
+fn fill_const_pcm(pcm_h: Handle, n: u64, val: f64) -> i64 {
+  tether pcm_h as p, nb {
+    let nf: u64 = nb / 8u64
+    let mut i: u64 = 0u64
+    while i < n {
+      ptr_setf64(p, i, nf, val)
+      i = i + 1u64
+    }
+  }
+  return 0i64
+}
+
+fn test_quaternions_and_traits() -> i64 {
+  // 1. Vec4 (sret ABI) & v2f64 SIMD vector ops
+  let a: Vec4 = vec4_make(1.0, 2.0, 3.0, 4.0)
+  let b: Vec4 = vec4_make(5.0, 6.0, 7.0, 8.0)
+  let s: Vec4 = vec4_add(a, b)
+  geis near(s.x, 6.0, 0.000001)
+  geis near(s.y, 8.0, 0.000001)
+  geis near(s.z, 10.0, 0.000001)
+  geis near(s.w, 12.0, 0.000001)
+  geis near(vec4_dot(a, b), 70.0, 0.000001)
+
+  // 2. Quaternion 90-deg Y rotation: q = (0, sin(45), 0, cos(45)) = (0, sqrt(0.5), 0, sqrt(0.5))
+  let s45: f64 = sqrt(0.5)
+  let qy90: Vec4 = quat_normalize(vec4_make(0.0, s45, 0.0, s45))
+  let qy180: Vec4 = quat_mul(qy90, qy90)
+  geis near(qy180.y, 1.0, 0.000001)
+  geis near(qy180.w, 0.0, 0.000001)
+
+  // Rotating +X by +90 deg around Y maps to -Z
+  let rx: Vec4 = quat_rotate_vec3(qy90, vec4_make(1.0, 0.0, 0.0, 0.0))
+  geis near(rx.x, 0.0, 0.000001)
+  geis near(rx.y, 0.0, 0.000001)
+  geis near(rx.z, -1.0, 0.000001)
+
+  // quat_from_to_dir((0,-1,0) -> (1,0,0)) rotates (0,-1,0) onto (1,0,0)
+  let qft: Vec4 = quat_from_to_dir(vec4_make(0.0, -1.0, 0.0, 0.0), vec4_make(1.0, 0.0, 0.0, 0.0))
+  let rot_down: Vec4 = quat_rotate_vec3(qft, vec4_make(0.0, -1.0, 0.0, 0.0))
+  geis near(rot_down.x, 1.0, 0.000001)
+  geis near(rot_down.y, 0.0, 0.000001)
+  geis near(rot_down.z, 0.0, 0.000001)
+
+  // 3. trait RigNode static dispatch (cross-module Hair/Skirt + local EarRigNode)
+  let eh: f64 = rig_hair_energy(0.2, 2.0, 0.2, 0.5)
+  let es: f64 = rig_skirt_energy(0.2, 2.0, 0.2, 0.5)
+  // Hair: 0.5 * (2.0*0.5) * 0.5 * 0.8 + 0.002 = 0.202
+  // Skirt: 0.5 * (2.0*0.5*0.85) * 0.5 * 0.75 + 0.002 = 0.161375
+  geis near(eh, 0.202, 0.00001)
+  geis near(es, 0.161375, 0.00001)
+  geis eh > es
+
+  let ear: EarRigNode = EarRigNode { stiffness: 3.0, length: 0.15 }
+  geis near(eval_local_rig(ear), 0.45, 0.000001)
+
+  let ok_msg: str = "PASS [1/5] Vec4 quaternions (sret ABI) + v2f64 SIMD + trait RigNode static dispatch"
+  r6_print_str(ok_msg)
+  r6_free(ok_msg)
+  return 0i64
+}
+
+fn test_springbone_verlet() -> i64 {
+  // 1. Direct v4f32 SIMD Verlet step + constraint check against scalar formula
+  let prev_v: v4f32 = v4f32_make(0.2f32, 1.0f32, 0.0f32, 0.0f32)
+  let curr_v: v4f32 = v4f32_make(0.2f32, 1.0f32, 0.0f32, 0.0f32)
+  let head_v: v4f32 = v4f32_make(0.0f32, 1.0f32, 0.0f32, 0.0f32)
+  let rest_v: v4f32 = v4f32_make(0.0f32, -1.0f32, 0.0f32, 0.0f32)
+  let grav_v: v4f32 = v4f32_make(0.0f32, -2.0f32, 0.0f32, 0.0f32)
+  let raw_v: v4f32 = spring_verlet_simd4_step(prev_v, curr_v, rest_v, grav_v, 0.016f32, 1.0f32, 0.35f32)
+  let proj_v: v4f32 = spring_verlet_simd4_constrain(raw_v, head_v, rest_v, 0.2f32)
+  let p: Vec4 = spring_v4_to_vec4(proj_v)
+  // Unconstrained delta = (0.2, -0.048, 0), len = sqrt(0.04 + 0.002304) = 0.20567936
+  let exp_len: f64 = sqrt(0.2 * 0.2 + 0.048 * 0.048)
+  geis near(p.x, 0.2 * (0.2 / exp_len), 0.0001)
+  geis near(p.y, 1.0 - 0.048 * (0.2 / exp_len), 0.0001)
+  geis near(p.z, 0.0, 0.0001)
+
+  // 2. 2-joint tethered SpringBone chain convergence test (180 steps)
+  // Buffer: 4 header f64s + 2 joints * 10 f64s = 24 f64s = 192 bytes
+  let joints_h: Handle = r6_alloc(192u64)
+  let col_h: Handle = r6_alloc(40u64)
+
+  tether joints_h as jp, jn {
+    let nf: u64 = jn / 8u64
+    // Root head at (0, 1.0, 0)
+    ptr_setf64(jp, 0u64, nf, 0.0)
+    ptr_setf64(jp, 1u64, nf, 1.0)
+    ptr_setf64(jp, 2u64, nf, 0.0)
+    ptr_setf64(jp, 3u64, nf, 0.0)
+
+    // Joint 0 starts horizontally displaced at (0.2, 1.0, 0), rest_dir=(0,-1,0), bone_len=0.2
+    ptr_setf64(jp, 4u64, nf, 0.2)
+    ptr_setf64(jp, 5u64, nf, 1.0)
+    ptr_setf64(jp, 6u64, nf, 0.0)
+    ptr_setf64(jp, 7u64, nf, 0.2)
+    ptr_setf64(jp, 8u64, nf, 1.0)
+    ptr_setf64(jp, 9u64, nf, 0.0)
+    ptr_setf64(jp, 10u64, nf, 0.0)
+    ptr_setf64(jp, 11u64, nf, -1.0)
+    ptr_setf64(jp, 12u64, nf, 0.0)
+    ptr_setf64(jp, 13u64, nf, 0.2)
+
+    // Joint 1 starts horizontally displaced at (0.4, 1.0, 0), rest_dir=(0,-1,0), bone_len=0.2
+    ptr_setf64(jp, 14u64, nf, 0.4)
+    ptr_setf64(jp, 15u64, nf, 1.0)
+    ptr_setf64(jp, 16u64, nf, 0.0)
+    ptr_setf64(jp, 17u64, nf, 0.4)
+    ptr_setf64(jp, 18u64, nf, 1.0)
+    ptr_setf64(jp, 19u64, nf, 0.0)
+    ptr_setf64(jp, 20u64, nf, 0.0)
+    ptr_setf64(jp, 21u64, nf, -1.0)
+    ptr_setf64(jp, 22u64, nf, 0.0)
+    ptr_setf64(jp, 23u64, nf, 0.2)
+  }
+
+  // Disabled collider (radius = 0, hit = 0)
+  tether col_h as cp, cn {
+    let cnf: u64 = cn / 8u64
+    ptr_setf64(cp, 0u64, cnf, 0.0)
+    ptr_setf64(cp, 1u64, cnf, 0.0)
+    ptr_setf64(cp, 2u64, cnf, 0.0)
+    ptr_setf64(cp, 3u64, cnf, 0.0)
+    ptr_setf64(cp, 4u64, cnf, 0.0)
+  }
+
+  let mut step: i64 = 0i64
+  let mut last_disp: f64 = 1.0
+  while step < 180i64 {
+    last_disp = spring_chain_step_buf(joints_h, 2u64, col_h, 0.016, 1.0, 0.35, -2.0)
+    step = step + 1i64
+  }
+
+  // Verify convergence & exact bone lengths
+  let mut j0x: f64 = 0.0
+  let mut j0y: f64 = 0.0
+  let mut j0z: f64 = 0.0
+  let mut j1x: f64 = 0.0
+  let mut j1y: f64 = 0.0
+  let mut j1z: f64 = 0.0
+  tether joints_h as jp2, jn2 {
+    let nf2: u64 = jn2 / 8u64
+    j0x = ptr_getf64(jp2, 7u64, nf2)
+    j0y = ptr_getf64(jp2, 8u64, nf2)
+    j0z = ptr_getf64(jp2, 9u64, nf2)
+    j1x = ptr_getf64(jp2, 17u64, nf2)
+    j1y = ptr_getf64(jp2, 18u64, nf2)
+    j1z = ptr_getf64(jp2, 19u64, nf2)
+  }
+  let len0: f64 = sqrt(j0x * j0x + (j0y - 1.0) * (j0y - 1.0) + j0z * j0z)
+  let len1: f64 = sqrt((j1x - j0x) * (j1x - j0x) + (j1y - j0y) * (j1y - j0y) + (j1z - j0z) * (j1z - j0z))
+  geis near(len0, 0.2, 0.0005)
+  geis near(len1, 0.2, 0.0005)
+  geis last_disp < 0.0005
+  geis abs_d(j1x) < 0.005
+  geis near(j1y, 0.6, 0.005)
+
+  // 3. Head sphere collider push-out test: sphere at (0.08, 0.80, 0.0), radius=0.10, hit=0.02 -> min_dist=0.12
+  // Hair lock hanging at (0.0, 0.80, 0.0) penetrates by 0.04 and must deflect outward in -X.
+  tether col_h as cp2, cn2 {
+    let cnf2: u64 = cn2 / 8u64
+    ptr_setf64(cp2, 0u64, cnf2, 0.08)
+    ptr_setf64(cp2, 1u64, cnf2, 0.80)
+    ptr_setf64(cp2, 2u64, cnf2, 0.0)
+    ptr_setf64(cp2, 3u64, cnf2, 0.10)
+    ptr_setf64(cp2, 4u64, cnf2, 0.02)
+  }
+  step = 0i64
+  while step < 40i64 {
+    let _d: f64 = spring_chain_step_buf(joints_h, 2u64, col_h, 0.016, 1.0, 0.35, -2.0)
+    step = step + 1i64
+  }
+  tether joints_h as jp3, jn3 {
+    let nf3: u64 = jn3 / 8u64
+    j0x = ptr_getf64(jp3, 7u64, nf3)
+    j0y = ptr_getf64(jp3, 8u64, nf3)
+    j0z = ptr_getf64(jp3, 9u64, nf3)
+  }
+  let col_dist: f64 = sqrt((j0x - 0.08) * (j0x - 0.08) + (j0y - 0.80) * (j0y - 0.80) + j0z * j0z)
+  let len0_after: f64 = sqrt(j0x * j0x + (j0y - 1.0) * (j0y - 1.0) + j0z * j0z)
+  geis j0x < -0.03
+  geis col_dist >= 0.118
+  geis near(len0_after, 0.2, 0.001)
+
+  // 4. Zero-copy rigid bone vertex deformation via tether/ptr_getf64/ptr_setf64
+  let verts_h: Handle = r6_alloc(48u64) // 2 vertices * 3 f64s
+  tether verts_h as vp, vn {
+    let vnf: u64 = vn / 8u64
+    ptr_setf64(vp, 0u64, vnf, 1.0)
+    ptr_setf64(vp, 1u64, vnf, 0.0)
+    ptr_setf64(vp, 2u64, vnf, 0.0)
+    ptr_setf64(vp, 3u64, vnf, 0.0)
+    ptr_setf64(vp, 4u64, vnf, 2.0)
+    ptr_setf64(vp, 5u64, vnf, 0.0)
+  }
+  let s45: f64 = sqrt(0.5)
+  let qy90: Vec4 = vec4_make(0.0, s45, 0.0, s45)
+  let sum_sq: f64 = spring_deform_vertices_buf(verts_h, 2u64, qy90, 0.0, 1.0, 0.0)
+  // v0: (1,0,0) -> (0,0,-1) + (0,1,0) = (0,1,-1), sq=2
+  // v1: (0,2,0) -> (0,2,0) + (0,1,0) = (0,3,0), sq=9 -> total=11
+  geis near(sum_sq, 11.0, 0.0001)
+
+  r6_free(verts_h)
+  r6_free(col_h)
+  r6_free(joints_h)
+
+  let ok_msg: str = "PASS [2/5] SpringBone Verlet convergence + sphere collider + v4f32 SIMD + vertex deform"
+  r6_print_str(ok_msg)
+  r6_free(ok_msg)
+  return 0i64
+}
+
+fn test_mtoon_shading() -> i64 {
+  // 1. MToon light ramp boundaries & smoothstep mid-transition
+  geis near(mtoon_light_intensity(-0.8, -0.05, 0.85), 0.0, 0.000001)
+  geis near(mtoon_light_intensity(1.0, -0.05, 0.85), 1.0, 0.000001)
+  let mid_li: f64 = mtoon_light_intensity(0.20, -0.05, 0.50)
+  // shift=-0.05, toony=0.5 -> max_val = 1 + (-1.05)*0.5 = 0.475; x=0.20 -> t=(0.25/0.525)=0.47619
+  geis mid_li > 0.40 && mid_li < 0.55
+
+  // 2. Direct 4-channel v4f32 SIMD MToon lighting & Vec4 sret return
+  let base_v: v4f32 = v4f32_make(1.0f32, 0.85f32, 0.80f32, 1.0f32)
+  let shade_v: v4f32 = v4f32_make(0.65f32, 0.60f32, 0.68f32, 1.0f32)
+  let rim_v: v4f32 = v4f32_make(0.20f32, 0.22f32, 0.32f32, 0.0f32)
+  let emis_v: v4f32 = v4f32_make(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+  // Shadowed front-facing pixel (ndotl=-0.8, ndotv=1.0 -> minimal rim)
+  let dark_c: Vec4 = mtoon_shade_rgba_v4(base_v, shade_v, rim_v, emis_v, -0.8f32, 1.0f32, -0.05f32, 0.85f32)
+  geis near(dark_c.x, 0.65, 0.002)
+  geis near(dark_c.y, 0.60, 0.002)
+  geis near(dark_c.z, 0.68, 0.002)
+  geis near(dark_c.w, 1.0, 0.001)
+
+  // Fully lit front-facing pixel (ndotl=1.0, ndotv=1.0)
+  let lit_c: Vec4 = mtoon_shade_rgba_v4(base_v, shade_v, rim_v, emis_v, 1.0f32, 1.0f32, -0.05f32, 0.85f32)
+  geis lit_c.x > 0.99
+  geis near(lit_c.y, 0.85, 0.005)
+  geis near(lit_c.z, 0.80, 0.005)
+
+  // Grazing view angle (ndotv=0.0) adds strong Fresnel rim boost vs front-facing
+  let rim_c: Vec4 = mtoon_shade_rgba_v4(base_v, shade_v, rim_v, emis_v, 1.0f32, 0.0f32, -0.05f32, 0.85f32)
+  geis rim_c.z > lit_c.z + 0.15
+
+  // 3. Inverted-hull outline extrusion along normal
+  let ext: Vec4 = mtoon_outline_extrude(vec4_make(1.0, 2.0, 3.0, 1.0), vec4_make(0.0, 3.0, 4.0, 0.01))
+  // Normalized normal = (0, 0.6, 0.8), extruded by 0.01 -> (1.0, 2.006, 3.008, 1.0)
+  geis near(ext.x, 1.0, 0.00001)
+  geis near(ext.y, 2.006, 0.00001)
+  geis near(ext.z, 3.008, 0.00001)
+  geis near(ext.w, 1.0, 0.00001)
+
+  // 4. Material buffer evaluation & batch 8-vertex zero-copy tethered mesh shading
+  let mat_h: Handle = r6_alloc(144u64) // 18 f64s
+  tether mat_h as mp, mn {
+    let mnf: u64 = mn / 8u64
+    ptr_setf64(mp, 0u64, mnf, 1.0)
+    ptr_setf64(mp, 1u64, mnf, 0.85)
+    ptr_setf64(mp, 2u64, mnf, 0.80)
+    ptr_setf64(mp, 3u64, mnf, 1.0)
+    ptr_setf64(mp, 4u64, mnf, 0.65)
+    ptr_setf64(mp, 5u64, mnf, 0.60)
+    ptr_setf64(mp, 6u64, mnf, 0.68)
+    ptr_setf64(mp, 7u64, mnf, 0.20)
+    ptr_setf64(mp, 8u64, mnf, 0.22)
+    ptr_setf64(mp, 9u64, mnf, 0.32)
+    ptr_setf64(mp, 10u64, mnf, 0.02)
+    ptr_setf64(mp, 11u64, mnf, 0.01)
+    ptr_setf64(mp, 12u64, mnf, 0.01)
+    ptr_setf64(mp, 13u64, mnf, -0.05)
+    ptr_setf64(mp, 14u64, mnf, 0.85)
+    ptr_setf64(mp, 15u64, mnf, 3.0)
+    ptr_setf64(mp, 16u64, mnf, 0.05)
+    ptr_setf64(mp, 17u64, mnf, 0.40)
+  }
+
+  let eval_lit: Vec4 = mtoon_eval_material_buf(mat_h, 0.9, 0.8)
+  let eval_shd: Vec4 = mtoon_eval_material_buf(mat_h, -0.6, 0.8)
+  geis eval_lit.x > eval_shd.x + 0.25
+
+  let n_verts: u64 = 8u64
+  let verts_h: Handle = r6_alloc(n_verts * 48u64) // 6 f64s/vert
+  let out_h: Handle = r6_alloc(n_verts * 32u64)   // 4 f64s/vert
+  tether verts_h as vp, vn {
+    let vnf: u64 = vn / 8u64
+    let mut i: u64 = 0u64
+    while i < n_verts {
+      let vb: u64 = i * 6u64
+      // Half lit (+Z), half shadowed (-Z), view along +Z
+      let nz: f64 = if i < 4u64 { 1.0 } else { -1.0 }
+      ptr_setf64(vp, vb + 0u64, vnf, 0.0)
+      ptr_setf64(vp, vb + 1u64, vnf, 0.2)
+      ptr_setf64(vp, vb + 2u64, vnf, nz)
+      ptr_setf64(vp, vb + 3u64, vnf, 0.0)
+      ptr_setf64(vp, vb + 4u64, vnf, 0.0)
+      ptr_setf64(vp, vb + 5u64, vnf, 1.0)
+      i = i + 1u64
+    }
+  }
+  let avg_luma: f64 = mtoon_shade_mesh_buf(verts_h, out_h, mat_h, n_verts, 0.0, 0.2, 1.0)
+  geis avg_luma > 0.65 && avg_luma < 0.90
+
+  // Verify lit vertex 0 is brighter than shadowed vertex 7
+  let mut r0: f64 = 0.0
+  let mut r7: f64 = 0.0
+  tether out_h as op, on {
+    let onf: u64 = on / 8u64
+    r0 = ptr_getf64(op, 0u64, onf)
+    r7 = ptr_getf64(op, 28u64, onf)
+  }
+  geis r0 > r7 + 0.20
+
+  r6_free(out_h)
+  r6_free(verts_h)
+  r6_free(mat_h)
+
+  let ok_msg: str = "PASS [3/5] MToon cel shading (v4f32 SIMD) + Fresnel rim + outline extrude + batch mesh"
+  r6_print_str(ok_msg)
+  r6_free(ok_msg)
+  return 0i64
+}
+
+fn test_lipsync_and_live2d() -> i64 {
+  // 1. Exhaustive enum Viseme mapping & Live2D mouth Vec4 targets
+  let v_sil: Viseme = lipsync_classify_viseme(0.05, 0.0)
+  let v_aa: Viseme = lipsync_classify_viseme(0.80, 0.0)
+  let v_ih: Viseme = lipsync_classify_viseme(0.75, 0.70)
+  let v_ou: Viseme = lipsync_classify_viseme(0.70, -0.75)
+  let v_ee: Viseme = lipsync_classify_viseme(0.65, 0.25)
+  let v_oh: Viseme = lipsync_classify_viseme(0.60, -0.25)
+
+  geis viseme_id(v_sil) == 0i64 && near(viseme_weight(v_sil), 0.0, 0.000001)
+  geis viseme_id(v_aa) == 1i64 && near(viseme_weight(v_aa), 0.80, 0.000001)
+  geis viseme_id(v_ih) == 2i64 && near(viseme_weight(v_ih), 0.75, 0.000001)
+  geis viseme_id(v_ou) == 3i64 && near(viseme_weight(v_ou), 0.70, 0.000001)
+  geis viseme_id(v_ee) == 4i64 && near(viseme_weight(v_ee), 0.65, 0.000001)
+  geis viseme_id(v_oh) == 5i64 && near(viseme_weight(v_oh), 0.60, 0.000001)
+
+  geis viseme_is_rounded(v_sil) == 0i64
+  geis viseme_is_rounded(v_aa) == 0i64
+  geis viseme_is_rounded(v_ih) == 0i64
+  geis viseme_is_rounded(v_ou) == 1i64
+  geis viseme_is_rounded(v_ee) == 0i64
+  geis viseme_is_rounded(v_oh) == 1i64
+
+  let m_ih: Vec4 = viseme_to_live2d_mouth(v_ih)
+  let m_ou: Vec4 = viseme_to_live2d_mouth(v_ou)
+  geis m_ih.y > 0.70 && m_ou.y < -0.70 && m_ou.w > 0.50
+
+  // 2. Pure-Runelle exp(-x) accuracy check
+  geis near(lipsync_exp_neg(0.0), 1.0, 0.000001)
+  geis near(lipsync_exp_neg(1.0), 0.367879441, 0.00001)
+
+  // 3. Zero-copy PCM envelope analyzer (48 kHz, 2400-sample chunks = 50 ms)
+  let n_pcm: u64 = 2400u64
+  let pcm_h: Handle = r6_alloc(n_pcm * 8u64)
+
+  // Quiet noise below noise floor (0.002 < 0.015) stays closed -> Viseme::Sil
+  fill_const_pcm(pcm_h, n_pcm, 0.002)
+  let st_quiet: LipSyncState = lipsync_analyze_pcm_buf(pcm_h, n_pcm, 48000.0, 0.0, 0.0)
+  geis near(st_quiet.open, 0.0, 0.000001)
+  geis viseme_id(lipsync_classify_viseme(st_quiet.open, st_quiet.mouth_form)) == 0i64
+
+  // Low-frequency dark vowel (~250 Hz -> half_period=96 at 48 kHz) over 5 chunks
+  fill_square_wave(pcm_h, n_pcm, 96u64, 0.40)
+  let mut open_v: f64 = 0.0
+  let mut form_v: f64 = 0.0
+  let mut it: i64 = 0i64
+  while it < 5i64 {
+    let st: LipSyncState = lipsync_analyze_pcm_buf(pcm_h, n_pcm, 48000.0, open_v, form_v)
+    open_v = st.open
+    form_v = st.mouth_form
+    it = it + 1i64
+  }
+  geis open_v > 0.70
+  geis form_v < -0.25
+  let vis_low: Viseme = lipsync_classify_viseme(open_v, form_v)
+  geis viseme_is_rounded(vis_low) == 1i64
+
+  // High-frequency bright vowel (~2400 Hz -> half_period=10 at 48 kHz) over 5 chunks
+  fill_square_wave(pcm_h, n_pcm, 10u64, 0.40)
+  open_v = 0.0
+  form_v = 0.0
+  it = 0i64
+  while it < 5i64 {
+    let st: LipSyncState = lipsync_analyze_pcm_buf(pcm_h, n_pcm, 48000.0, open_v, form_v)
+    open_v = st.open
+    form_v = st.mouth_form
+    it = it + 1i64
+  }
+  geis open_v > 0.70
+  geis form_v > 0.25
+  let vis_hi: Viseme = lipsync_classify_viseme(open_v, form_v)
+  geis viseme_id(vis_hi) == 2i64 || viseme_id(vis_hi) == 4i64
+
+  // Exponential release decay on silence chunk (960 samples = 20 ms)
+  fill_const_pcm(pcm_h, 960u64, 0.0)
+  let st_decay: LipSyncState = lipsync_analyze_pcm_buf(pcm_h, 960u64, 48000.0, open_v, form_v)
+  geis st_decay.open < open_v && st_decay.open > 0.20
+
+  r6_free(pcm_h)
+
+  // 4. Live2D parameter blending: v4f32 SIMD + tethered buffer Override/Additive/Multiply
+  let b4: v4f32 = v4f32_make(0.0f32, 10.0f32, 1.0f32, 0.0f32)
+  let t4: v4f32 = v4f32_make(20.0f32, -10.0f32, 0.0f32, 0.8f32)
+  let blended4: Vec4 = spring_v4_to_vec4(live2d_blend4_simd(b4, t4, 0.5f32))
+  geis near(blended4.x, 10.0, 0.0001)
+  geis near(blended4.y, 0.0, 0.0001)
+  geis near(blended4.z, 0.5, 0.0001)
+  geis near(blended4.w, 0.4, 0.0001)
+
+  // 4 Live2D parameters: [ParamAngleX, ParamAngleY, ParamMouthOpenY, ParamEyeLOpen]
+  let dst_h: Handle = r6_alloc(32u64)
+  let lay_h: Handle = r6_alloc(32u64)
+  let min_h: Handle = r6_alloc(32u64)
+  let max_h: Handle = r6_alloc(32u64)
+
+  tether dst_h as dp, dn {
+    let dnf: u64 = dn / 8u64
+    ptr_setf64(dp, 0u64, dnf, 0.0)
+    ptr_setf64(dp, 1u64, dnf, 0.0)
+    ptr_setf64(dp, 2u64, dnf, 0.2)
+    ptr_setf64(dp, 3u64, dnf, 1.0)
+  }
+  tether lay_h as lp, ln {
+    let lnf: u64 = ln / 8u64
+    ptr_setf64(lp, 0u64, lnf, 20.0)
+    ptr_setf64(lp, 1u64, lnf, -10.0)
+    ptr_setf64(lp, 2u64, lnf, 1.0)
+    ptr_setf64(lp, 3u64, lnf, 0.0)
+  }
+  tether min_h as minp, minn {
+    let minnf: u64 = minn / 8u64
+    ptr_setf64(minp, 0u64, minnf, -30.0)
+    ptr_setf64(minp, 1u64, minnf, -30.0)
+    ptr_setf64(minp, 2u64, minnf, 0.0)
+    ptr_setf64(minp, 3u64, minnf, 0.0)
+  }
+  tether max_h as maxp, maxn {
+    let maxnf: u64 = maxn / 8u64
+    ptr_setf64(maxp, 0u64, maxnf, 30.0)
+    ptr_setf64(maxp, 1u64, maxnf, 30.0)
+    ptr_setf64(maxp, 2u64, maxnf, 1.0)
+    ptr_setf64(maxp, 3u64, maxnf, 1.0)
+  }
+
+  // Override blend (weight 0.5): -> [10.0, -5.0, 0.6, 0.5]
+  let d1: f64 = live2d_blend_params_buf(dst_h, lay_h, min_h, max_h, 4u64, 0.5, ParamBlendMode::Override)
+  geis near(d1, 15.9, 0.001)
+
+  // Additive blend (weight 1.0): -> [30.0, -15.0, 1.0 (clamped!), 0.5]
+  let d2: f64 = live2d_blend_params_buf(dst_h, lay_h, min_h, max_h, 4u64, 1.0, ParamBlendMode::Additive)
+  geis near(d2, 30.4, 0.001)
+
+  // Multiply blend on eye blink (lay=[0.5, 0.5, 0.5, 0.0], weight 1.0): -> [15.0, -7.5, 0.5, 0.0]
+  tether lay_h as lp2, ln2 {
+    let lnf2: u64 = ln2 / 8u64
+    ptr_setf64(lp2, 0u64, lnf2, 0.5)
+    ptr_setf64(lp2, 1u64, lnf2, 0.5)
+    ptr_setf64(lp2, 2u64, lnf2, 0.5)
+    ptr_setf64(lp2, 3u64, lnf2, 0.0)
+  }
+  let _d3: f64 = live2d_blend_params_buf(dst_h, lay_h, min_h, max_h, 4u64, 1.0, ParamBlendMode::Multiply)
+  tether dst_h as dp2, dn2 {
+    let dnf2: u64 = dn2 / 8u64
+    geis near(ptr_getf64(dp2, 0u64, dnf2), 15.0, 0.001)
+    geis near(ptr_getf64(dp2, 1u64, dnf2), -7.5, 0.001)
+    geis near(ptr_getf64(dp2, 2u64, dnf2), 0.5, 0.001)
+    geis near(ptr_getf64(dp2, 3u64, dnf2), 0.0, 0.001)
+  }
+
+  r6_free(max_h)
+  r6_free(min_h)
+  r6_free(lay_h)
+  r6_free(dst_h)
+
+  let ok_msg: str = "PASS [4/5] Lip-sync PCM envelope + enum Viseme match + Live2D parameter blending"
+  r6_print_str(ok_msg)
+  r6_free(ok_msg)
+  return 0i64
+}
+
+fn main() -> i64 {
+  test_quaternions_and_traits()
+  test_springbone_verlet()
+  test_mtoon_shading()
+  test_lipsync_and_live2d()
+
+  let live_h: u64 = r6_vheap_live_handles()
+  let live_b: u64 = r6_vheap_live_bytes()
+  geis live_h == 0u64
+  geis live_b == 0u64
+
+  let ok_msg: str = "PASS [5/5] Zero vheap leaks verified (live_handles=0, live_bytes=0)"
+  r6_print_str(ok_msg)
+  r6_free(ok_msg)
+  geis r6_vheap_live_handles() == 0u64
+  geis r6_vheap_live_bytes() == 0u64
+  return 0i64
+}
