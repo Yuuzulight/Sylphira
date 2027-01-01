@@ -1,4 +1,10 @@
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <math.h>
