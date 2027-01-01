@@ -1,0 +1,334 @@
+// Sylphira Runelle 2.0 (Stage-6c): VRM 1.0 MToon Cel Shading, 4-Channel v4f32 SIMD
+// Lighting, Parametric Fresnel Rim, Inverted-Hull Outline Extrusion & Tethered Batch Mesh.
+// Imports Vec4 (sret ABI) from springbone_s6.rmi via separate compilation.
+module sylphira_mtoon_s6
+
+export struct MToonParams {
+  shift: f64,
+  toony: f64,
+  rim_power: f64,
+  rim_lift: f64,
+  rim_mix: f64,
+  outline_width: f64,
+}
+
+fn mt_clamp01(v: f64) -> f64 {
+  if v < 0.0 { return 0.0 }
+  if v > 1.0 { return 1.0 }
+  return v
+}
+
+fn mt_max0(v: f64) -> f64 {
+  return if v < 0.0 { 0.0 } else { v }
+}
+
+// Pure-Runelle deterministic power for x in [0, 1] and p > 0 (zero libm dependency).
+// Uses integer square-and-multiply plus binary sqrt refinement for fractional part.
+fn mt_pow_unit(x: f64, p: f64) -> f64 {
+  let xc: f64 = mt_clamp01(x)
+  if p <= 0.0 { return 1.0 }
+  if xc <= 0.0 { return 0.0 }
+  if xc >= 1.0 { return 1.0 }
+  let ip: i64 = i64_from_f64(p)
+  let mut acc: f64 = 1.0
+  let mut k: i64 = 0i64
+  while k < ip {
+    acc = acc * xc
+    k = k + 1i64
+  }
+  let mut frac: f64 = p - f64_from_i64(ip)
+  let mut root: f64 = xc
+  let mut bit: i64 = 0i64
+  while bit < 16i64 {
+    root = sqrt(root)
+    frac = frac * 2.0
+    if frac >= 1.0 {
+      acc = acc * root
+      frac = frac - 1.0
+    }
+    bit = bit + 1i64
+  }
+  return acc
+}
+
+// WGSL / GLSL smoothstep(edge0, edge1, x).
+export fn mtoon_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+  let span: f64 = edge1 - edge0
+  if span <= 0.000001 {
+    return if x >= edge0 { 1.0 } else { 0.0 }
+  }
+  let t: f64 = mt_clamp01((x - edge0) / span)
+  return t * t * (3.0 - 2.0 * t)
+}
+
+// VRM 1.0 VRMC_materials_mtoon cel ramp matching vrm_mtoon.wgsl:
+//   min_val = shift
+//   max_val = mix(1.0, min_val, clamp(toony, 0, 1))
+//   intensity = smoothstep(min_val, max_val, ndotl)
+export fn mtoon_light_intensity(ndotl: f64, shift: f64, toony: f64) -> f64 {
+  let tc: f64 = mt_clamp01(toony)
+  let min_val: f64 = shift
+  let max_val: f64 = 1.0 + (min_val - 1.0) * tc
+  if max_val <= min_val + 0.0001 {
+    return if ndotl >= min_val { 1.0 } else { 0.0 }
+  }
+  return mtoon_smoothstep(min_val, max_val, ndotl)
+}
+
+// Parametric Fresnel rim factor matching vrm_mtoon.wgsl:
+//   rim_raw = clamp(1 - max(ndotv, 0) + rim_lift, 0, 1)
+//   rim = pow(rim_raw, max(rim_power, 0.01)) * mix(1.0, light_intensity, rim_mix)
+export fn mtoon_fresnel_rim(
+  ndotv: f64,
+  rim_lift: f64,
+  rim_power: f64,
+  light_intensity: f64,
+  rim_mix: f64
+) -> f64 {
+  let raw: f64 = mt_clamp01(1.0 - mt_max0(ndotv) + rim_lift)
+  let pw: f64 = if rim_power < 0.01 { 0.01 } else { rim_power }
+  let fresnel: f64 = mt_pow_unit(raw, pw)
+  let mix_f: f64 = 1.0 + (light_intensity - 1.0) * mt_clamp01(rim_mix)
+  return fresnel * mix_f
+}
+
+// 4-channel v4f32 SIMD MToon cel + rim + emissive evaluation (R, G, B, A in parallel).
+export fn mtoon_shade_simd4(
+  base_rgba: v4f32,
+  shade_rgba: v4f32,
+  rim_rgba: v4f32,
+  emis_rgba: v4f32,
+  light_t: f32,
+  rim_w: f32
+) -> v4f32 {
+  let inv_t: v4f32 = v4f32_splat(1.0f32 - light_t)
+  let tv: v4f32 = v4f32_splat(light_t)
+  let rv: v4f32 = v4f32_splat(rim_w)
+  let cel: v4f32 = shade_rgba * inv_t + base_rgba * tv
+  return cel + rim_rgba * rv + emis_rgba
+}
+
+fn mt_v4_to_clamped_rgba(c: v4f32, alpha: f64) -> Vec4 {
+  let r: f64 = mt_clamp01(f64_from_f32(v4f32_hsum(c * v4f32_make(1.0f32, 0.0f32, 0.0f32, 0.0f32))))
+  let g: f64 = mt_clamp01(f64_from_f32(v4f32_hsum(c * v4f32_make(0.0f32, 1.0f32, 0.0f32, 0.0f32))))
+  let b: f64 = mt_clamp01(f64_from_f32(v4f32_hsum(c * v4f32_make(0.0f32, 0.0f32, 1.0f32, 0.0f32))))
+  let a: f64 = mt_clamp01(alpha)
+  return Vec4 { x: r, y: g, z: b, w: a }
+}
+
+// High-level 4-channel v4f32 SIMD MToon shader returning Vec4 RGBA via sret ABI.
+export fn mtoon_shade_rgba_v4(
+  base_rgba: v4f32,
+  shade_rgba: v4f32,
+  rim_rgba: v4f32,
+  emis_rgba: v4f32,
+  ndotl: f32,
+  ndotv: f32,
+  shift: f32,
+  toony: f32
+) -> Vec4 {
+  let li: f64 = mtoon_light_intensity(f64_from_f32(ndotl), f64_from_f32(shift), f64_from_f32(toony))
+  let rim: f64 = mtoon_fresnel_rim(f64_from_f32(ndotv), 0.05, 3.0, li, 0.4)
+  let shaded: v4f32 = mtoon_shade_simd4(
+    base_rgba,
+    shade_rgba,
+    rim_rgba,
+    emis_rgba,
+    f32_from_f64(li),
+    f32_from_f64(rim)
+  )
+  let a: f64 = f64_from_f32(v4f32_hsum(base_rgba * v4f32_make(0.0f32, 0.0f32, 0.0f32, 1.0f32)))
+  return mt_v4_to_clamped_rgba(shaded, a)
+}
+
+// Inverted-hull world-space outline extrusion using v2f64 SIMD.
+// norm_and_width packs (nx, ny, nz, outline_width); returns extruded Vec4 (x, y, z, 1.0).
+export fn mtoon_outline_extrude(pos: Vec4, norm_and_width: Vec4) -> Vec4 {
+  let nlen: f64 = sqrt(
+    norm_and_width.x * norm_and_width.x +
+    norm_and_width.y * norm_and_width.y +
+    norm_and_width.z * norm_and_width.z
+  )
+  if nlen <= 0.000001 {
+    return Vec4 { x: pos.x, y: pos.y, z: pos.z, w: 1.0 }
+  }
+  let w: f64 = norm_and_width.w
+  let scale: f64 = w / nlen
+  let sv: v2f64 = v2f64_splat(scale)
+  let xy: v2f64 = v2f64_make(pos.x, pos.y) + v2f64_make(norm_and_width.x, norm_and_width.y) * sv
+  let oz: f64 = pos.z + norm_and_width.z * scale
+  return Vec4 { x: v2f64_lo(xy), y: v2f64_hi(xy), z: oz, w: 1.0 }
+}
+
+// Evaluates a full 18-f64 MToon material buffer via zero-copy tether/ptr_getf64:
+//   [0..3]  = base_rgba (r, g, b, a)
+//   [4..6]  = shade_rgb (r, g, b)
+//   [7..9]  = rim_rgb (r, g, b)
+//   [10..12]= emissive_rgb (r, g, b)
+//   [13]    = shadingShiftFactor
+//   [14]    = shadingToonyFactor
+//   [15]    = parametricRimFresnelPowerFactor
+//   [16]    = parametricRimLiftFactor
+//   [17]    = rimLightingMixFactor
+export fn mtoon_eval_material_buf(mat_h: Handle, ndotl: f64, ndotv: f64) -> Vec4 {
+  let mut br: f64 = 1.0
+  let mut bg: f64 = 1.0
+  let mut bb: f64 = 1.0
+  let mut ba: f64 = 1.0
+  let mut sr: f64 = 0.65
+  let mut sg: f64 = 0.60
+  let mut sb: f64 = 0.68
+  let mut rr: f64 = 0.20
+  let mut rg: f64 = 0.22
+  let mut rb: f64 = 0.32
+  let mut er: f64 = 0.0
+  let mut eg: f64 = 0.0
+  let mut eb: f64 = 0.0
+  let mut shift: f64 = -0.05
+  let mut toony: f64 = 0.85
+  let mut rim_pow: f64 = 3.0
+  let mut rim_lift: f64 = 0.05
+  let mut rim_mix: f64 = 0.40
+
+  tether mat_h as mp, mn {
+    let nf: u64 = mn / 8u64
+    br = ptr_getf64(mp, 0u64, nf)
+    bg = ptr_getf64(mp, 1u64, nf)
+    bb = ptr_getf64(mp, 2u64, nf)
+    ba = ptr_getf64(mp, 3u64, nf)
+    sr = ptr_getf64(mp, 4u64, nf)
+    sg = ptr_getf64(mp, 5u64, nf)
+    sb = ptr_getf64(mp, 6u64, nf)
+    rr = ptr_getf64(mp, 7u64, nf)
+    rg = ptr_getf64(mp, 8u64, nf)
+    rb = ptr_getf64(mp, 9u64, nf)
+    er = ptr_getf64(mp, 10u64, nf)
+    eg = ptr_getf64(mp, 11u64, nf)
+    eb = ptr_getf64(mp, 12u64, nf)
+    shift = ptr_getf64(mp, 13u64, nf)
+    toony = ptr_getf64(mp, 14u64, nf)
+    rim_pow = ptr_getf64(mp, 15u64, nf)
+    rim_lift = ptr_getf64(mp, 16u64, nf)
+    rim_mix = ptr_getf64(mp, 17u64, nf)
+  }
+
+  let li: f64 = mtoon_light_intensity(ndotl, shift, toony)
+  let rim_w: f64 = mtoon_fresnel_rim(ndotv, rim_lift, rim_pow, li, rim_mix)
+  let base_v: v4f32 = v4f32_make(f32_from_f64(br), f32_from_f64(bg), f32_from_f64(bb), f32_from_f64(ba))
+  let shade_v: v4f32 = v4f32_make(f32_from_f64(sr), f32_from_f64(sg), f32_from_f64(sb), f32_from_f64(ba))
+  let rim_v: v4f32 = v4f32_make(f32_from_f64(rr), f32_from_f64(rg), f32_from_f64(rb), 0.0f32)
+  let emis_v: v4f32 = v4f32_make(f32_from_f64(er), f32_from_f64(eg), f32_from_f64(eb), 0.0f32)
+
+  let lit: v4f32 = mtoon_shade_simd4(base_v, shade_v, rim_v, emis_v, f32_from_f64(li), f32_from_f64(rim_w))
+  return mt_v4_to_clamped_rgba(lit, ba)
+}
+
+// Batch zero-copy mesh MToon shading via tether/ptr_getf64/ptr_setf64 + v4f32 SIMD.
+// verts_h packs n_verts * 6 f64 values: [nx, ny, nz, vx, vy, vz] (surface normal + view dir).
+// out_rgba_h packs n_verts * 4 f64 values: [r, g, b, a].
+// Returns average Rec.709 luminance across all shaded vertices.
+export fn mtoon_shade_mesh_buf(
+  verts_h: Handle,
+  out_rgba_h: Handle,
+  mat_h: Handle,
+  n_verts: u64,
+  lx: f64,
+  ly: f64,
+  lz: f64
+) -> f64 {
+  if n_verts == 0u64 { return 0.0 }
+  let llen: f64 = sqrt(lx * lx + ly * ly + lz * lz)
+  let nlx: f64 = if llen > 0.000001 { lx / llen } else { 0.0 }
+  let nly: f64 = if llen > 0.000001 { ly / llen } else { 1.0 }
+  let nlz: f64 = if llen > 0.000001 { lz / llen } else { 0.0 }
+
+  let mut br: f64 = 1.0
+  let mut bg: f64 = 1.0
+  let mut bb: f64 = 1.0
+  let mut ba: f64 = 1.0
+  let mut sr: f64 = 0.65
+  let mut sg: f64 = 0.60
+  let mut sb: f64 = 0.68
+  let mut rr: f64 = 0.20
+  let mut rg: f64 = 0.22
+  let mut rb: f64 = 0.32
+  let mut er: f64 = 0.0
+  let mut eg: f64 = 0.0
+  let mut eb: f64 = 0.0
+  let mut shift: f64 = -0.05
+  let mut toony: f64 = 0.85
+  let mut rim_pow: f64 = 3.0
+  let mut rim_lift: f64 = 0.05
+  let mut rim_mix: f64 = 0.40
+
+  tether mat_h as mp, mn {
+    let mnf: u64 = mn / 8u64
+    br = ptr_getf64(mp, 0u64, mnf)
+    bg = ptr_getf64(mp, 1u64, mnf)
+    bb = ptr_getf64(mp, 2u64, mnf)
+    ba = ptr_getf64(mp, 3u64, mnf)
+    sr = ptr_getf64(mp, 4u64, mnf)
+    sg = ptr_getf64(mp, 5u64, mnf)
+    sb = ptr_getf64(mp, 6u64, mnf)
+    rr = ptr_getf64(mp, 7u64, mnf)
+    rg = ptr_getf64(mp, 8u64, mnf)
+    rb = ptr_getf64(mp, 9u64, mnf)
+    er = ptr_getf64(mp, 10u64, mnf)
+    eg = ptr_getf64(mp, 11u64, mnf)
+    eb = ptr_getf64(mp, 12u64, mnf)
+    shift = ptr_getf64(mp, 13u64, mnf)
+    toony = ptr_getf64(mp, 14u64, mnf)
+    rim_pow = ptr_getf64(mp, 15u64, mnf)
+    rim_lift = ptr_getf64(mp, 16u64, mnf)
+    rim_mix = ptr_getf64(mp, 17u64, mnf)
+  }
+
+  let base_v: v4f32 = v4f32_make(f32_from_f64(br), f32_from_f64(bg), f32_from_f64(bb), f32_from_f64(ba))
+  let shade_v: v4f32 = v4f32_make(f32_from_f64(sr), f32_from_f64(sg), f32_from_f64(sb), f32_from_f64(ba))
+  let rim_v: v4f32 = v4f32_make(f32_from_f64(rr), f32_from_f64(rg), f32_from_f64(rb), 0.0f32)
+  let emis_v: v4f32 = v4f32_make(f32_from_f64(er), f32_from_f64(eg), f32_from_f64(eb), 0.0f32)
+
+  let mut sum_luma: f64 = 0.0
+  tether verts_h as vp, vn {
+    let vnf: u64 = vn / 8u64
+    tether out_rgba_h as op, on {
+      let onf: u64 = on / 8u64
+      let mut i: u64 = 0u64
+      while i < n_verts {
+        let vb: u64 = i * 6u64
+        let nx: f64 = ptr_getf64(vp, vb + 0u64, vnf)
+        let ny: f64 = ptr_getf64(vp, vb + 1u64, vnf)
+        let nz: f64 = ptr_getf64(vp, vb + 2u64, vnf)
+        let vx: f64 = ptr_getf64(vp, vb + 3u64, vnf)
+        let vy: f64 = ptr_getf64(vp, vb + 4u64, vnf)
+        let vz: f64 = ptr_getf64(vp, vb + 5u64, vnf)
+
+        let nlen: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+        let vlen: f64 = sqrt(vx * vx + vy * vy + vz * vz)
+        let unx: f64 = if nlen > 0.000001 { nx / nlen } else { 0.0 }
+        let uny: f64 = if nlen > 0.000001 { ny / nlen } else { 1.0 }
+        let unz: f64 = if nlen > 0.000001 { nz / nlen } else { 0.0 }
+        let uvx: f64 = if vlen > 0.000001 { vx / vlen } else { 0.0 }
+        let uvy: f64 = if vlen > 0.000001 { vy / vlen } else { 0.0 }
+        let uvz: f64 = if vlen > 0.000001 { vz / vlen } else { 1.0 }
+
+        let ndotl: f64 = unx * nlx + uny * nly + unz * nlz
+        let ndotv: f64 = unx * uvx + uny * uvy + unz * uvz
+        let li: f64 = mtoon_light_intensity(ndotl, shift, toony)
+        let rw: f64 = mtoon_fresnel_rim(ndotv, rim_lift, rim_pow, li, rim_mix)
+        let lit: v4f32 = mtoon_shade_simd4(base_v, shade_v, rim_v, emis_v, f32_from_f64(li), f32_from_f64(rw))
+        let rgba: Vec4 = mt_v4_to_clamped_rgba(lit, ba)
+
+        let ob: u64 = i * 4u64
+        ptr_setf64(op, ob + 0u64, onf, rgba.x)
+        ptr_setf64(op, ob + 1u64, onf, rgba.y)
+        ptr_setf64(op, ob + 2u64, onf, rgba.z)
+        ptr_setf64(op, ob + 3u64, onf, rgba.w)
+
+        sum_luma = sum_luma + 0.2126 * rgba.x + 0.7152 * rgba.y + 0.0722 * rgba.z
+        i = i + 1u64
+      }
+    }
+  }
+  return sum_luma / f64_from_u64(n_verts)
+}

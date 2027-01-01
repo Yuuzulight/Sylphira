@@ -1,0 +1,292 @@
+// Sylphira Runelle 2.0 (Stage-6c): Lip-Sync Envelope Analyzer, enum Viseme + Exhaustive
+// match, and Live2D Parameter Layer Blending via tether/ptr_getf64 & v2f64/v4f32 SIMD.
+// Imports Vec4 (sret ABI) from springbone_s6.rmi via separate compilation.
+module sylphira_lipsync_s6
+
+export enum Viseme {
+  Sil,
+  Aa(f64),
+  Ih(f64),
+  Ou(f64),
+  Ee(f64),
+  Oh(f64),
+}
+
+export enum ParamBlendMode {
+  Override,
+  Additive,
+  Multiply,
+}
+
+export struct LipSyncState {
+  open: f64,
+  mouth_form: f64,
+  rms: f64,
+  zcr_hz: f64,
+}
+
+const NOISE_FLOOR: f64 = 0.015
+const FULL_SCALE_RMS: f64 = 0.25
+const ATTACK_SECONDS: f64 = 0.04
+const RELEASE_SECONDS: f64 = 0.14
+const FORM_SMOOTH_SECONDS: f64 = 0.08
+
+fn ls_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+fn ls_abs(v: f64) -> f64 {
+  return if v < 0.0 { -v } else { v }
+}
+
+// Pure-Runelle deterministic exp(-x) for x >= 0 (zero libm dependency).
+// Uses repeated halving y = x / 2^k until y <= 0.125, 6th-order Taylor polynomial, then squaring.
+export fn lipsync_exp_neg(x: f64) -> f64 {
+  if x <= 0.0 { return 1.0 }
+  if x >= 30.0 { return 0.0 }
+  let mut y: f64 = x
+  let mut halves: i64 = 0i64
+  while y > 0.125 {
+    y = y * 0.5
+    halves = halves + 1i64
+  }
+  let t1: f64 = -y
+  let t2: f64 = (y * y) * 0.5
+  let t3: f64 = -(y * y * y) / 6.0
+  let t4: f64 = (y * y * y * y) / 24.0
+  let t5: f64 = -(y * y * y * y * y) / 120.0
+  let t6: f64 = (y * y * y * y * y * y) / 720.0
+  let mut r: f64 = 1.0 + t1 + t2 + t3 + t4 + t5 + t6
+  let mut k: i64 = 0i64
+  while k < halves {
+    r = r * r
+    k = k + 1i64
+  }
+  return ls_clamp(r, 0.0, 1.0)
+}
+
+// Approximate x^0.8 for x in [0, 1] using x^(13/16) = x^(1/2 + 1/4 + 1/16) (within ~0.008).
+fn ls_pow08(x: f64) -> f64 {
+  let xc: f64 = ls_clamp(x, 0.0, 1.0)
+  if xc <= 0.0 { return 0.0 }
+  if xc >= 1.0 { return 1.0 }
+  let r2: f64 = sqrt(xc)       // x^(1/2)
+  let r4: f64 = sqrt(r2)       // x^(1/4)
+  let r8: f64 = sqrt(r4)       // x^(1/8)
+  let r16: f64 = sqrt(r8)      // x^(1/16)
+  let r32: f64 = sqrt(r16)     // x^(1/32)
+  // 1/2 + 1/4 + 1/32 = 25/32 = 0.78125; add r64 -> 51/64 = 0.796875 (~0.8)
+  let r64: f64 = sqrt(r32)
+  return r2 * r4 * r32 * r64
+}
+
+fn ls_damp(current: f64, target: f64, tau: f64, dt: f64) -> f64 {
+  if dt <= 0.0 { return current }
+  if tau <= 0.0 || dt >= 12.0 * tau { return target }
+  let alpha: f64 = 1.0 - lipsync_exp_neg(dt / tau)
+  return current + (target - current) * alpha
+}
+
+// Maps (open in [0,1], mouth_form in [-1,1]) to tagged enum Viseme matching Sylphira thresholds.
+export fn lipsync_classify_viseme(open: f64, mouth_form: f64) -> Viseme {
+  let oc: f64 = ls_clamp(open, 0.0, 1.0)
+  let fc: f64 = ls_clamp(mouth_form, -1.0, 1.0)
+  if oc < 0.20 {
+    return Viseme::Sil
+  }
+  if fc > 0.40 {
+    return Viseme::Ih(oc)
+  }
+  if fc > 0.10 {
+    return Viseme::Ee(oc)
+  }
+  if fc < -0.40 {
+    return Viseme::Ou(oc)
+  }
+  if fc < -0.10 {
+    return Viseme::Oh(oc)
+  }
+  return Viseme::Aa(oc)
+}
+
+export fn viseme_id(v: Viseme) -> i64 {
+  return match v {
+    Viseme::Sil => 0i64,
+    Viseme::Aa(_) => 1i64,
+    Viseme::Ih(_) => 2i64,
+    Viseme::Ou(_) => 3i64,
+    Viseme::Ee(_) => 4i64,
+    Viseme::Oh(_) => 5i64,
+  }
+}
+
+export fn viseme_weight(v: Viseme) -> f64 {
+  return match v {
+    Viseme::Sil => 0.0,
+    Viseme::Aa(w) => w,
+    Viseme::Ih(w) => w,
+    Viseme::Ou(w) => w,
+    Viseme::Ee(w) => w,
+    Viseme::Oh(w) => w,
+  }
+}
+
+// Exhaustive match mapping Viseme -> Live2D/VRM mouth parameter vector:
+//   Vec4 { x: ParamMouthOpenY, y: ParamMouthForm, z: JawOpen, w: LipRound }
+export fn viseme_to_live2d_mouth(v: Viseme) -> Vec4 {
+  return match v {
+    Viseme::Sil => Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+    Viseme::Aa(w) => Vec4 { x: w, y: 0.05, z: w * 0.90, w: 0.15 },
+    Viseme::Ih(w) => Vec4 { x: w * 0.55, y: 0.85, z: w * 0.35, w: 0.0 },
+    Viseme::Ou(w) => Vec4 { x: w * 0.65, y: -0.85, z: w * 0.50, w: w * 0.95 },
+    Viseme::Ee(w) => Vec4 { x: w * 0.72, y: 0.50, z: w * 0.55, w: 0.05 },
+    Viseme::Oh(w) => Vec4 { x: w * 0.80, y: -0.45, z: w * 0.70, w: w * 0.70 },
+  }
+}
+
+// Zero-copy PCM f64 envelope analyzer via tether/ptr_getf64 + v2f64 SIMD energy sum.
+// Matches Sylphira's AudioLipSyncAnalyzer (RMS noise gate, ZCR Hz, 1st-order HP/LP tilt,
+// exponential attack/release damping & form smoothing).
+export fn lipsync_analyze_pcm_buf(
+  pcm_h: Handle,
+  n_samples: u64,
+  sample_rate: f64,
+  prev_open: f64,
+  prev_form: f64
+) -> LipSyncState {
+  if n_samples == 0u64 || sample_rate <= 0.0 {
+    return LipSyncState { open: prev_open, mouth_form: prev_form, rms: 0.0, zcr_hz: 0.0 }
+  }
+
+  let mut sum_sq_v: v2f64 = v2f64_splat(0.0)
+  let mut sum_sq_tail: f64 = 0.0
+  let mut zcr_cnt: i64 = 0i64
+  let mut prev_s: f64 = 0.0
+  let mut prev_hp: f64 = 0.0
+  let mut low_e: f64 = 0.0
+  let mut high_e: f64 = 0.0
+
+  tether pcm_h as pp, pn {
+    let nf: u64 = pn / 8u64
+
+    // Pass 1: 2-lane v2f64 SIMD RMS energy accumulation
+    let mut i: u64 = 0u64
+    while i + 1u64 < n_samples {
+      let s0: f64 = ls_clamp(ptr_getf64(pp, i, nf), -1.0, 1.0)
+      let s1: f64 = ls_clamp(ptr_getf64(pp, i + 1u64, nf), -1.0, 1.0)
+      let sv: v2f64 = v2f64_make(s0, s1)
+      sum_sq_v = sum_sq_v + sv * sv
+      i = i + 2u64
+    }
+    if i < n_samples {
+      let st: f64 = ls_clamp(ptr_getf64(pp, i, nf), -1.0, 1.0)
+      sum_sq_tail = st * st
+    }
+
+    // Pass 2: zero-crossing rate + 1st-order HP/LP spectral tilt
+    let mut k: u64 = 0u64
+    while k < n_samples {
+      let s: f64 = ls_clamp(ptr_getf64(pp, k, nf), -1.0, 1.0)
+      if k > 0u64 {
+        if (prev_s >= 0.0 && s < 0.0) || (prev_s < 0.0 && s >= 0.0) {
+          zcr_cnt = zcr_cnt + 1i64
+        }
+        let hp: f64 = 0.5 * (prev_hp + s - prev_s)
+        let lp: f64 = s - hp
+        high_e = high_e + hp * hp
+        low_e = low_e + lp * lp
+        prev_hp = hp
+      }
+      prev_s = s
+      k = k + 1u64
+    }
+  }
+
+  let total_sq: f64 = v2f64_hsum(sum_sq_v) + sum_sq_tail
+  let n_f: f64 = f64_from_u64(n_samples)
+  let dt: f64 = n_f / sample_rate
+  let rms: f64 = sqrt(total_sq / n_f)
+
+  let mut target_open: f64 = 0.0
+  let mut target_form: f64 = 0.0
+  let mut zcr_hz: f64 = 0.0
+
+  if rms > NOISE_FLOOR {
+    let norm: f64 = (rms - NOISE_FLOOR) / (FULL_SCALE_RMS - NOISE_FLOOR)
+    target_open = ls_pow08(norm)
+    if n_samples > 1u64 {
+      zcr_hz = f64_from_i64(zcr_cnt) / (2.0 * dt)
+    }
+    let zcr_score: f64 = ls_clamp((zcr_hz - 750.0) / 1000.0, -1.0, 1.0)
+    let band_sum: f64 = low_e + high_e
+    let tilt_score: f64 = if band_sum > 0.000000000001 {
+      ls_clamp(((high_e - low_e) / band_sum) * 1.5, -1.0, 1.0)
+    } else {
+      0.0
+    }
+    target_form = ls_clamp(0.65 * zcr_score + 0.35 * tilt_score, -1.0, 1.0)
+  }
+
+  let tau_open: f64 = if target_open >= prev_open { ATTACK_SECONDS } else { RELEASE_SECONDS }
+  let next_open: f64 = ls_clamp(ls_damp(prev_open, target_open, tau_open, dt), 0.0, 1.0)
+  let next_form: f64 = ls_clamp(ls_damp(prev_form, target_form, FORM_SMOOTH_SECONDS, dt), -1.0, 1.0)
+
+  return LipSyncState { open: next_open, mouth_form: next_form, rms: rms, zcr_hz: zcr_hz }
+}
+
+// ---- Live2D Parameter Blending (4-Channel v4f32 SIMD + Zero-Copy Tethered Buffer) ----
+
+// 4-channel v4f32 SIMD linear blend of 4 Live2D parameters simultaneously.
+export fn live2d_blend4_simd(base_v: v4f32, target_v: v4f32, weight: f32) -> v4f32 {
+  let w: v4f32 = v4f32_splat(weight)
+  return base_v + (target_v - base_v) * w
+}
+
+// Zero-copy Live2D Cubism parameter layer blend over arbitrary parameter buffers via tether/ptr_getf64.
+// Blends layer_h into dst_h clamped to [min_h, max_h] using exhaustive ParamBlendMode match.
+// Returns total L1 parameter change across all n_params channels.
+export fn live2d_blend_params_buf(
+  dst_h: Handle,
+  layer_h: Handle,
+  min_h: Handle,
+  max_h: Handle,
+  n_params: u64,
+  weight: f64,
+  mode: ParamBlendMode
+) -> f64 {
+  let w: f64 = ls_clamp(weight, 0.0, 1.0)
+  let mut total_delta: f64 = 0.0
+
+  tether dst_h as dp, dn {
+    let dnf: u64 = dn / 8u64
+    tether layer_h as lp, ln {
+      let lnf: u64 = ln / 8u64
+      tether min_h as minp, minn {
+        let minnf: u64 = minn / 8u64
+        tether max_h as maxp, maxn {
+          let maxnf: u64 = maxn / 8u64
+          let mut i: u64 = 0u64
+          while i < n_params {
+            let cur: f64 = ptr_getf64(dp, i, dnf)
+            let lay: f64 = ptr_getf64(lp, i, lnf)
+            let lo: f64 = ptr_getf64(minp, i, minnf)
+            let hi: f64 = ptr_getf64(maxp, i, maxnf)
+
+            let blended: f64 = match mode {
+              ParamBlendMode::Override => cur + (lay - cur) * w,
+              ParamBlendMode::Additive => cur + lay * w,
+              ParamBlendMode::Multiply => cur * (1.0 + (lay - 1.0) * w),
+            }
+            let clamped: f64 = ls_clamp(blended, lo, hi)
+            ptr_setf64(dp, i, dnf, clamped)
+            total_delta = total_delta + ls_abs(clamped - cur)
+            i = i + 1u64
+          }
+        }
+      }
+    }
+  }
+  return total_delta
+}

@@ -1,0 +1,415 @@
+// Sylphira Runelle 2.0 (Stage-6c): 3D Quaternion Math, Verlet SpringBone Physics,
+// v4f32/v2f64 SIMD Integration, trait RigNode Static Dispatch & Tethered Buffers.
+module sylphira_springbone_s6
+
+export struct Vec4 {
+  x: f64,
+  y: f64,
+  z: f64,
+  w: f64,
+}
+
+export struct HairRigNode {
+  rest_len: f64,
+  stiffness: f64,
+  drag: f64,
+}
+
+export struct SkirtRigNode {
+  rest_len: f64,
+  stiffness: f64,
+  drag: f64,
+}
+
+trait RigNode {
+  fn rest_length(self) -> f64
+  fn damping_factor(self) -> f64
+  fn spring_force(self, disp: f64) -> f64
+}
+
+impl HairRigNode {
+  fn make(rest_len: f64, stiffness: f64, drag: f64) -> HairRigNode {
+    return HairRigNode { rest_len: rest_len, stiffness: stiffness, drag: drag }
+  }
+}
+
+impl SkirtRigNode {
+  fn make(rest_len: f64, stiffness: f64, drag: f64) -> SkirtRigNode {
+    return SkirtRigNode { rest_len: rest_len, stiffness: stiffness, drag: drag }
+  }
+}
+
+impl RigNode for HairRigNode {
+  fn rest_length(self) -> f64 {
+    return self.rest_len
+  }
+  fn damping_factor(self) -> f64 {
+    return 1.0 - self.drag
+  }
+  fn spring_force(self, disp: f64) -> f64 {
+    return self.stiffness * disp
+  }
+}
+
+impl RigNode for SkirtRigNode {
+  fn rest_length(self) -> f64 {
+    return self.rest_len
+  }
+  fn damping_factor(self) -> f64 {
+    // Skirt panels use slightly heavier aerodynamic damping than hair strands.
+    let d: f64 = 1.0 - self.drag * 1.25
+    return if d < 0.05 { 0.05 } else { d }
+  }
+  fn spring_force(self, disp: f64) -> f64 {
+    return self.stiffness * disp * 0.85
+  }
+}
+
+// Monomorphized static dispatch (zero vtables / zero indirect calls).
+fn rig_node_energy<T: RigNode>(node: T, disp: f64) -> f64 {
+  let f: f64 = node.spring_force(disp)
+  let damp: f64 = node.damping_factor()
+  let len: f64 = node.rest_length()
+  return 0.5 * f * disp * damp + len * 0.01
+}
+
+export fn rig_hair_energy(rest_len: f64, stiffness: f64, drag: f64, disp: f64) -> f64 {
+  let node: HairRigNode = HairRigNode::make(rest_len, stiffness, drag)
+  return rig_node_energy(node, disp)
+}
+
+export fn rig_skirt_energy(rest_len: f64, stiffness: f64, drag: f64, disp: f64) -> f64 {
+  let node: SkirtRigNode = SkirtRigNode::make(rest_len, stiffness, drag)
+  return rig_node_energy(node, disp)
+}
+
+// ---- Scalar helpers ----
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  return v
+}
+
+fn abs_f64(v: f64) -> f64 {
+  return if v < 0.0 { -v } else { v }
+}
+
+// ---- Vec4 (sret ABI) & v2f64 SIMD Vector / Quaternion Math ----
+
+export fn vec4_make(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
+  return Vec4 { x: x, y: y, z: z, w: w }
+}
+
+export fn vec4_add(a: Vec4, b: Vec4) -> Vec4 {
+  let lo: v2f64 = v2f64_make(a.x, a.y) + v2f64_make(b.x, b.y)
+  let hi: v2f64 = v2f64_make(a.z, a.w) + v2f64_make(b.z, b.w)
+  return Vec4 { x: v2f64_lo(lo), y: v2f64_hi(lo), z: v2f64_lo(hi), w: v2f64_hi(hi) }
+}
+
+export fn vec4_scale(v: Vec4, s: f64) -> Vec4 {
+  let sv: v2f64 = v2f64_splat(s)
+  let lo: v2f64 = v2f64_make(v.x, v.y) * sv
+  let hi: v2f64 = v2f64_make(v.z, v.w) * sv
+  return Vec4 { x: v2f64_lo(lo), y: v2f64_hi(lo), z: v2f64_lo(hi), w: v2f64_hi(hi) }
+}
+
+export fn vec4_dot(a: Vec4, b: Vec4) -> f64 {
+  let p0: v2f64 = v2f64_make(a.x, a.y) * v2f64_make(b.x, b.y)
+  let p1: v2f64 = v2f64_make(a.z, a.w) * v2f64_make(b.z, b.w)
+  return v2f64_hsum(p0 + p1)
+}
+
+export fn quat_identity() -> Vec4 {
+  return Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+export fn quat_normalize(q: Vec4) -> Vec4 {
+  let n2: f64 = vec4_dot(q, q)
+  if n2 <= 0.000000000001 {
+    return quat_identity()
+  }
+  let inv: f64 = 1.0 / sqrt(n2)
+  return vec4_scale(q, inv)
+}
+
+// Hamilton quaternion product (a * b) returned via 4-field sret ABI.
+export fn quat_mul(a: Vec4, b: Vec4) -> Vec4 {
+  let x: f64 = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+  let y: f64 = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+  let z: f64 = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+  let w: f64 = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+  return Vec4 { x: x, y: y, z: z, w: w }
+}
+
+// Rotates 3D vector (v.x, v.y, v.z) by unit quaternion q using t = 2 * cross(q.xyz, v).
+export fn quat_rotate_vec3(q: Vec4, v: Vec4) -> Vec4 {
+  let tx: f64 = 2.0 * (q.y * v.z - q.z * v.y)
+  let ty: f64 = 2.0 * (q.z * v.x - q.x * v.z)
+  let tz: f64 = 2.0 * (q.x * v.y - q.y * v.x)
+
+  let cx: f64 = q.y * tz - q.z * ty
+  let cy: f64 = q.z * tx - q.x * tz
+  let cz: f64 = q.x * ty - q.y * tx
+
+  return Vec4 {
+    x: v.x + q.w * tx + cx,
+    y: v.y + q.w * ty + cy,
+    z: v.z + q.w * tz + cz,
+    w: v.w,
+  }
+}
+
+// Shortest-arc quaternion rotating normalized direction from_d onto to_d.
+export fn quat_from_to_dir(from_d: Vec4, to_d: Vec4) -> Vec4 {
+  let fl: f64 = sqrt(from_d.x * from_d.x + from_d.y * from_d.y + from_d.z * from_d.z)
+  let tl: f64 = sqrt(to_d.x * to_d.x + to_d.y * to_d.y + to_d.z * to_d.z)
+  if fl <= 0.00000001 || tl <= 0.00000001 {
+    return quat_identity()
+  }
+  let fx: f64 = from_d.x / fl
+  let fy: f64 = from_d.y / fl
+  let fz: f64 = from_d.z / fl
+  let tx: f64 = to_d.x / tl
+  let ty: f64 = to_d.y / tl
+  let tz: f64 = to_d.z / tl
+
+  let d: f64 = clamp_f64(fx * tx + fy * ty + fz * tz, -1.0, 1.0)
+  if d > 0.999999 {
+    return quat_identity()
+  }
+  if d < -0.999999 {
+    // 180-degree rotation around an orthogonal axis.
+    let ax: f64 = if abs_f64(fx) < 0.9 { 0.0 } else { 1.0 }
+    let ay: f64 = if abs_f64(fx) < 0.9 { -fz } else { 0.0 }
+    let az: f64 = if abs_f64(fx) < 0.9 { fy } else { -fx }
+    let q180: Vec4 = Vec4 { x: ax, y: ay, z: az, w: 0.0 }
+    return quat_normalize(q180)
+  }
+  let cx: f64 = fy * tz - fz * ty
+  let cy: f64 = fz * tx - fx * tz
+  let cz: f64 = fx * ty - fy * tx
+  let qraw: Vec4 = Vec4 { x: cx, y: cy, z: cz, w: 1.0 + d }
+  return quat_normalize(qraw)
+}
+
+// ---- Packed 4-Lane v4f32 SIMD Verlet Integration ----
+
+export fn spring_v4_to_vec4(v: v4f32) -> Vec4 {
+  let x: f32 = v4f32_hsum(v * v4f32_make(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+  let y: f32 = v4f32_hsum(v * v4f32_make(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+  let z: f32 = v4f32_hsum(v * v4f32_make(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+  let w: f32 = v4f32_hsum(v * v4f32_make(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+  return Vec4 {
+    x: f64_from_f32(x),
+    y: f64_from_f32(y),
+    z: f64_from_f32(z),
+    w: f64_from_f32(w),
+  }
+}
+
+// Integrates 3D position (x, y, z, 0) in a single 128-bit v4f32 SIMD register:
+//   next = curr + (curr - prev) * (1 - drag) + rest_dir * (stiffness * dt) + grav * dt
+export fn spring_verlet_simd4_step(
+  prev_v: v4f32,
+  curr_v: v4f32,
+  rest_v: v4f32,
+  grav_v: v4f32,
+  dt: f32,
+  stiffness: f32,
+  drag: f32
+) -> v4f32 {
+  let vel: v4f32 = (curr_v - prev_v) * v4f32_splat(1.0f32 - drag)
+  let stiff_f: v4f32 = rest_v * v4f32_splat(stiffness * dt)
+  let grav_f: v4f32 = grav_v * v4f32_splat(dt)
+  return curr_v + vel + stiff_f + grav_f
+}
+
+// Constrains a 3D tail point packed in v4f32 to exact bone_len from head_v.
+export fn spring_verlet_simd4_constrain(
+  next_v: v4f32,
+  head_v: v4f32,
+  rest_v: v4f32,
+  bone_len: f32
+) -> v4f32 {
+  let delta: v4f32 = next_v - head_v
+  let d2: f32 = v4f32_hsum(delta * delta)
+  if d2 <= 0.0000000001f32 {
+    return head_v + rest_v * v4f32_splat(bone_len)
+  }
+  let inv_d: f32 = bone_len / sqrt(d2)
+  return head_v + delta * v4f32_splat(inv_d)
+}
+
+// ---- Zero-Copy Tethered Multi-Joint Chain Verlet Solver + Sphere Collider ----
+//
+// joints_h f64 buffer layout:
+//   [0..2] = root head position (hx, hy, hz), [3] = reserved (0.0)
+//   For joint j in 0..n_joints, base = 4 + j * 10:
+//     [base+0..2] = prev_tail (x, y, z)
+//     [base+3..5] = curr_tail (x, y, z)
+//     [base+6..8] = rest_dir (x, y, z)
+//     [base+9]    = bone_len
+//
+// collider_h f64 buffer layout (5 f64s = 40 bytes):
+//   [0..2] = sphere center (cx, cy, cz), [3] = sphere radius, [4] = joint hit_radius
+//
+// Returns maximum tail displacement across all joints in this step (for convergence tests).
+export fn spring_chain_step_buf(
+  joints_h: Handle,
+  n_joints: u64,
+  collider_h: Handle,
+  dt: f64,
+  stiffness: f64,
+  drag: f64,
+  grav_y: f64
+) -> f64 {
+  let dt_c: f64 = clamp_f64(dt, 0.0, 0.05)
+  let stiff_c: f64 = clamp_f64(stiffness, 0.0, 4.0)
+  let drag_c: f64 = clamp_f64(drag, 0.0, 1.0)
+  let dt32: f32 = f32_from_f64(dt_c)
+  let stiff32: f32 = f32_from_f64(stiff_c)
+  let drag32: f32 = f32_from_f64(drag_c)
+  let grav_v: v4f32 = v4f32_make(0.0f32, f32_from_f64(grav_y), 0.0f32, 0.0f32)
+
+  let mut cx: f64 = 0.0
+  let mut cy: f64 = 0.0
+  let mut cz: f64 = 0.0
+  let mut min_col_d: f64 = 0.0
+  tether collider_h as cp, cn {
+    let cnf: u64 = cn / 8u64
+    cx = ptr_getf64(cp, 0u64, cnf)
+    cy = ptr_getf64(cp, 1u64, cnf)
+    cz = ptr_getf64(cp, 2u64, cnf)
+    min_col_d = ptr_getf64(cp, 3u64, cnf) + ptr_getf64(cp, 4u64, cnf)
+  }
+
+  let mut max_disp: f64 = 0.0
+  tether joints_h as jp, jn {
+    let nf: u64 = jn / 8u64
+    let mut hx: f64 = ptr_getf64(jp, 0u64, nf)
+    let mut hy: f64 = ptr_getf64(jp, 1u64, nf)
+    let mut hz: f64 = ptr_getf64(jp, 2u64, nf)
+
+    let mut j: u64 = 0u64
+    while j < n_joints {
+      let base: u64 = 4u64 + j * 10u64
+      let px: f64 = ptr_getf64(jp, base + 0u64, nf)
+      let py: f64 = ptr_getf64(jp, base + 1u64, nf)
+      let pz: f64 = ptr_getf64(jp, base + 2u64, nf)
+
+      let ux: f64 = ptr_getf64(jp, base + 3u64, nf)
+      let uy: f64 = ptr_getf64(jp, base + 4u64, nf)
+      let uz: f64 = ptr_getf64(jp, base + 5u64, nf)
+
+      let rx_raw: f64 = ptr_getf64(jp, base + 6u64, nf)
+      let ry_raw: f64 = ptr_getf64(jp, base + 7u64, nf)
+      let rz_raw: f64 = ptr_getf64(jp, base + 8u64, nf)
+      let blen: f64 = clamp_f64(ptr_getf64(jp, base + 9u64, nf), 0.001, 10.0)
+
+      // Normalize rest direction
+      let rlen: f64 = sqrt(rx_raw * rx_raw + ry_raw * ry_raw + rz_raw * rz_raw)
+      let rx: f64 = if rlen > 0.000001 { rx_raw / rlen } else { 0.0 }
+      let ry: f64 = if rlen > 0.000001 { ry_raw / rlen } else { -1.0 }
+      let rz: f64 = if rlen > 0.000001 { rz_raw / rlen } else { 0.0 }
+
+      // Execute Verlet step & length projection via 4-lane v4f32 SIMD
+      let prev_v: v4f32 = v4f32_make(f32_from_f64(px), f32_from_f64(py), f32_from_f64(pz), 0.0f32)
+      let curr_v: v4f32 = v4f32_make(f32_from_f64(ux), f32_from_f64(uy), f32_from_f64(uz), 0.0f32)
+      let head_v: v4f32 = v4f32_make(f32_from_f64(hx), f32_from_f64(hy), f32_from_f64(hz), 0.0f32)
+      let rest_v: v4f32 = v4f32_make(f32_from_f64(rx), f32_from_f64(ry), f32_from_f64(rz), 0.0f32)
+
+      let raw_v: v4f32 = spring_verlet_simd4_step(prev_v, curr_v, rest_v, grav_v, dt32, stiff32, drag32)
+      let proj_v: v4f32 = spring_verlet_simd4_constrain(raw_v, head_v, rest_v, f32_from_f64(blen))
+      let p4: Vec4 = spring_v4_to_vec4(proj_v)
+
+      let mut nx: f64 = p4.x
+      let mut ny: f64 = p4.y
+      let mut nz: f64 = p4.z
+
+      // Sphere collider push-out + bone-length re-projection in f64
+      if min_col_d > 0.0 {
+        let dx: f64 = nx - cx
+        let dy: f64 = ny - cy
+        let dz: f64 = nz - cz
+        let cdist: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+        if cdist < min_col_d {
+          let pnx: f64 = if cdist > 0.000001 { dx / cdist } else { 1.0 }
+          let pny: f64 = if cdist > 0.000001 { dy / cdist } else { 0.0 }
+          let pnz: f64 = if cdist > 0.000001 { dz / cdist } else { 0.0 }
+          let out_x: f64 = cx + pnx * min_col_d
+          let out_y: f64 = cy + pny * min_col_d
+          let out_z: f64 = cz + pnz * min_col_d
+
+          let bx: f64 = out_x - hx
+          let by: f64 = out_y - hy
+          let bz: f64 = out_z - hz
+          let bd: f64 = sqrt(bx * bx + by * by + bz * bz)
+          if bd > 0.000001 {
+            nx = hx + (bx / bd) * blen
+            ny = hy + (by / bd) * blen
+            nz = hz + (bz / bd) * blen
+          }
+        }
+      }
+
+      let mx: f64 = nx - ux
+      let my: f64 = ny - uy
+      let mz: f64 = nz - uz
+      let disp: f64 = sqrt(mx * mx + my * my + mz * mz)
+      if disp > max_disp {
+        max_disp = disp
+      }
+
+      // Write prev = curr, curr = next back to zero-copy buffer
+      ptr_setf64(jp, base + 0u64, nf, ux)
+      ptr_setf64(jp, base + 1u64, nf, uy)
+      ptr_setf64(jp, base + 2u64, nf, uz)
+      ptr_setf64(jp, base + 3u64, nf, nx)
+      ptr_setf64(jp, base + 4u64, nf, ny)
+      ptr_setf64(jp, base + 5u64, nf, nz)
+
+      // Next joint in chain attaches to this joint's updated tail
+      hx = nx
+      hy = ny
+      hz = nz
+      j = j + 1u64
+    }
+  }
+  return max_disp
+}
+
+// Zero-copy rigid bone vertex deformation via tether/ptr_getf64/ptr_setf64.
+// verts_h packs n_verts * 3 f64 values: [vx, vy, vz, ...].
+// Returns sum of squared distances from origin after deformation.
+export fn spring_deform_vertices_buf(
+  verts_h: Handle,
+  n_verts: u64,
+  q: Vec4,
+  tx: f64,
+  ty: f64,
+  tz: f64
+) -> f64 {
+  let qn: Vec4 = quat_normalize(q)
+  let mut sum_sq: f64 = 0.0
+  tether verts_h as vp, vn {
+    let nf: u64 = vn / 8u64
+    let mut i: u64 = 0u64
+    while i < n_verts {
+      let base: u64 = i * 3u64
+      let vx: f64 = ptr_getf64(vp, base + 0u64, nf)
+      let vy: f64 = ptr_getf64(vp, base + 1u64, nf)
+      let vz: f64 = ptr_getf64(vp, base + 2u64, nf)
+      let r: Vec4 = quat_rotate_vec3(qn, Vec4 { x: vx, y: vy, z: vz, w: 0.0 })
+      let ox: f64 = r.x + tx
+      let oy: f64 = r.y + ty
+      let oz: f64 = r.z + tz
+      ptr_setf64(vp, base + 0u64, nf, ox)
+      ptr_setf64(vp, base + 1u64, nf, oy)
+      ptr_setf64(vp, base + 2u64, nf, oz)
+      sum_sq = sum_sq + ox * ox + oy * oy + oz * oz
+      i = i + 1u64
+    }
+  }
+  return sum_sq
+}
