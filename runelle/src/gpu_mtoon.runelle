@@ -1,0 +1,63 @@
+program
+// Sylphira Runelle 1.2 standalone @gpu MToon shader & outline extrusion kernels
+// Compiles cleanly with runellec-ptx (--arch sm_80 | sm_120) and runellec-spirv (validated via spirv-val)
+
+// Computes per-pixel MToon cel-shaded premultiplied BGRA (packed 0xAARRGGBB / BGRA bytes).
+// params (12 x i32, fixed-point 0..255 colors and milli-unit 0..1000 / -1000..1000 factors):
+//   [0..2]=base_r,g,b  [3..5]=shade_r,g,b  [6]=shift_q  [7]=toony_q
+//   [8..10]=rim_r,g,b  [11]=rim_mix_q
+@gpu kernel fn syl_mtoon_shade(ndotl_q: *const i32, rim_q: *const i32, params: *const i32, n: Int) -> Int {
+  let id = tid()
+  geis n >= 0
+  if id >= n {
+    return 0
+  }
+  let ndotl = load_i32(ndotl_q, id, n)
+  let rim_raw = load_i32(rim_q, id, n)
+  let base_r = load_i32(params, 0, 12)
+  let base_g = load_i32(params, 1, 12)
+  let base_b = load_i32(params, 2, 12)
+  let shade_r = load_i32(params, 3, 12)
+  let shade_g = load_i32(params, 4, 12)
+  let shade_b = load_i32(params, 5, 12)
+  let shift_q = load_i32(params, 6, 12)
+  let toony_q = load_i32(params, 7, 12)
+  let rim_r = load_i32(params, 8, 12)
+  let rim_g = load_i32(params, 9, 12)
+  let rim_b = load_i32(params, 10, 12)
+  let rim_mix = load_i32(params, 11, 12)
+
+  // Toon shading step factor t in [0..1000]
+  let mut t = (((ndotl - shift_q) * toony_q) / 1000) + 500
+  if t < 0 { t = 0 }
+  if t > 1000 { t = 1000 }
+  let inv_t = 1000 - t
+
+  let mut rim = (rim_raw * rim_mix) / 1000
+  if rim < 0 { rim = 0 }
+  if rim > 1000 { rim = 1000 }
+
+  let mut r = ((shade_r * inv_t) + (base_r * t)) / 1000 + ((rim_r * rim) / 1000)
+  let mut g = ((shade_g * inv_t) + (base_g * t)) / 1000 + ((rim_g * rim) / 1000)
+  let mut b = ((shade_b * inv_t) + (base_b * t)) / 1000 + ((rim_b * rim) / 1000)
+  if r < 0 { r = 0 }
+  if r > 255 { r = 255 }
+  if g < 0 { g = 0 }
+  if g > 255 { g = 255 }
+  if b < 0 { b = 0 }
+  if b > 255 { b = 255 }
+  return (b * 1) + (g * 256) + (r * 65536)
+}
+
+// Extrudes vertex position component along vertex normal component for MToon inverted-hull outlines.
+// All quantities are signed milli-unit fixed-point i32 values (scale = 1000).
+@gpu kernel fn syl_outline_extrude(pos_q: *const i32, norm_q: *const i32, n: Int, width_q: Int) -> Int {
+  let id = tid()
+  geis n >= 0
+  if id >= n {
+    return 0
+  }
+  let p = load_i32(pos_q, id, n)
+  let nv = load_i32(norm_q, id, n)
+  return p + ((nv * width_q) / 1000)
+}

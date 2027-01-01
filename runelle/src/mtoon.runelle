@@ -1,0 +1,135 @@
+// Sylphira Runelle 1.1.0: MToon Material & VRM Expression Slot Parsing
+module mtoon
+
+export const EXPR_AA: Int = 0
+export const EXPR_IH: Int = 1
+export const EXPR_OU: Int = 2
+export const EXPR_EE: Int = 3
+export const EXPR_OH: Int = 4
+export const EXPR_BLINK: Int = 5
+export const EXPR_BLINK_L: Int = 6
+export const EXPR_BLINK_R: Int = 7
+export const EXPR_HAPPY: Int = 8
+export const EXPR_ANGRY: Int = 9
+export const EXPR_SAD: Int = 10
+export const EXPR_RELAXED: Int = 11
+export const EXPR_SURPRISED: Int = 12
+export const EXPR_NEUTRAL: Int = 13
+
+//@needs heap
+fn expr_slot_from_name(s: Int) -> Int {
+  if s <= 0 { return -1 }
+  if s_eq_ci_lit(s, "aa") != 0 || s_eq_ci_lit(s, "a") != 0 { return EXPR_AA }
+  if s_eq_ci_lit(s, "ih") != 0 || s_eq_ci_lit(s, "i") != 0 { return EXPR_IH }
+  if s_eq_ci_lit(s, "ou") != 0 || s_eq_ci_lit(s, "u") != 0 { return EXPR_OU }
+  if s_eq_ci_lit(s, "ee") != 0 || s_eq_ci_lit(s, "e") != 0 { return EXPR_EE }
+  if s_eq_ci_lit(s, "oh") != 0 || s_eq_ci_lit(s, "o") != 0 { return EXPR_OH }
+  if s_eq_ci_lit(s, "blink") != 0 { return EXPR_BLINK }
+  if s_eq_ci_lit(s, "blinkLeft") != 0 || s_eq_ci_lit(s, "blink_l") != 0 { return EXPR_BLINK_L }
+  if s_eq_ci_lit(s, "blinkRight") != 0 || s_eq_ci_lit(s, "blink_r") != 0 { return EXPR_BLINK_R }
+  if s_eq_ci_lit(s, "happy") != 0 || s_eq_ci_lit(s, "joy") != 0 { return EXPR_HAPPY }
+  if s_eq_ci_lit(s, "angry") != 0 { return EXPR_ANGRY }
+  if s_eq_ci_lit(s, "sad") != 0 || s_eq_ci_lit(s, "sorrow") != 0 { return EXPR_SAD }
+  if s_eq_ci_lit(s, "relaxed") != 0 || s_eq_ci_lit(s, "fun") != 0 { return EXPR_RELAXED }
+  if s_eq_ci_lit(s, "surprised") != 0 { return EXPR_SURPRISED }
+  if s_eq_ci_lit(s, "neutral") != 0 { return EXPR_NEUTRAL }
+  return -1
+}
+
+//@needs heap
+fn expr_override_mode(s: Int) -> Int {
+  if s <= 0 { return 0 }
+  if s_eq_ci_lit(s, "block") != 0 { return 1 }
+  if s_eq_ci_lit(s, "blend") != 0 { return 2 }
+  return 0
+}
+
+//@needs heap
+fn mtoon_lit_f32_bits(lit: Int) -> Int {
+  let b = syl_f32_parse(lit)
+  r4_free(lit)
+  return b
+}
+
+//@needs heap
+fn mtoon_read_color_into(arr: Int, dst_h: Int, off: Int, count: Int) -> Int {
+  if jr_kind(arr) != JR_ARR { return 0 }
+  let n = u_min(jr_arr_len(arr), count)
+  let mut i = 0
+  while i < n {
+    let bits = jr_num_f32_bits(jr_arr_get(arr, i), syl_f32_from_i32(1))
+    r4_set32(dst_h, off + i, bits)
+    i = i + 1
+  }
+  return n
+}
+
+// Populates 24-word MToon descriptor matching syl_vrm_set_mat(). Returns alpha_cutoff f32 bits.
+//@needs heap
+fn mtoon_parse_mat(mat_obj: Int, data_out_h: Int) -> Int {
+  let one = syl_f32_from_i32(1)
+  let zero = syl_f32_from_i32(0)
+  // Defaults
+  r4_set32(data_out_h, 0, one); r4_set32(data_out_h, 1, one); r4_set32(data_out_h, 2, one); r4_set32(data_out_h, 3, one)
+  r4_set32(data_out_h, 4, mtoon_lit_f32_bits("0.65"))
+  r4_set32(data_out_h, 5, mtoon_lit_f32_bits("0.60"))
+  r4_set32(data_out_h, 6, mtoon_lit_f32_bits("0.68"))
+  r4_set32(data_out_h, 7, mtoon_lit_f32_bits("-0.05"))
+  r4_set32(data_out_h, 8, mtoon_lit_f32_bits("0.85"))
+  r4_set32(data_out_h, 9, mtoon_lit_f32_bits("0.20"))
+  r4_set32(data_out_h, 10, mtoon_lit_f32_bits("0.22"))
+  r4_set32(data_out_h, 11, mtoon_lit_f32_bits("0.32"))
+  r4_set32(data_out_h, 12, mtoon_lit_f32_bits("3.0"))
+  r4_set32(data_out_h, 13, mtoon_lit_f32_bits("0.05"))
+  r4_set32(data_out_h, 14, mtoon_lit_f32_bits("0.4"))
+  r4_set32(data_out_h, 15, zero); r4_set32(data_out_h, 16, zero); r4_set32(data_out_h, 17, zero)
+  r4_set32(data_out_h, 18, 1) // world outline
+  r4_set32(data_out_h, 19, mtoon_lit_f32_bits("0.006"))
+  r4_set32(data_out_h, 20, mtoon_lit_f32_bits("0.12"))
+  r4_set32(data_out_h, 21, mtoon_lit_f32_bits("0.08"))
+  r4_set32(data_out_h, 22, mtoon_lit_f32_bits("0.14"))
+  r4_set32(data_out_h, 23, 0) // opaque
+  let mut cutoff = mtoon_lit_f32_bits("0.5")
+  if jr_kind(mat_obj) != JR_OBJ { return cutoff }
+
+  let pbr = jr_obj_get_lit(mat_obj, "pbrMetallicRoughness")
+  if pbr > 0 {
+    let bcf = jr_obj_get_lit(pbr, "baseColorFactor")
+    if bcf > 0 { mtoon_read_color_into(bcf, data_out_h, 0, 4) }
+  }
+  let em = jr_obj_get_lit(mat_obj, "emissiveFactor")
+  if em > 0 { mtoon_read_color_into(em, data_out_h, 15, 3) }
+  let am = jr_obj_get_str(mat_obj, "alphaMode")
+  if am > 0 {
+    if s_eq_lit(am, "MASK") != 0 { r4_set32(data_out_h, 23, 1) }
+    else if s_eq_lit(am, "BLEND") != 0 { r4_set32(data_out_h, 23, 2) }
+  }
+  cutoff = jr_obj_get_f32_bits(mat_obj, "alphaCutoff", cutoff)
+
+  // VRM 1.0 VRMC_materials_mtoon extension
+  let exts = jr_obj_get_lit(mat_obj, "extensions")
+  if exts > 0 {
+    let mt = jr_obj_get_lit(exts, "VRMC_materials_mtoon")
+    if mt > 0 {
+      let sc = jr_obj_get_lit(mt, "shadeColorFactor")
+      if sc > 0 { mtoon_read_color_into(sc, data_out_h, 4, 3) }
+      r4_set32(data_out_h, 7, jr_obj_get_f32_bits(mt, "shadingShiftFactor", r4_get32(data_out_h, 7)))
+      r4_set32(data_out_h, 8, jr_obj_get_f32_bits(mt, "shadingToonyFactor", r4_get32(data_out_h, 8)))
+      let rc = jr_obj_get_lit(mt, "parametricRimColorFactor")
+      if rc > 0 { mtoon_read_color_into(rc, data_out_h, 9, 3) }
+      r4_set32(data_out_h, 12, jr_obj_get_f32_bits(mt, "parametricRimFresnelPowerFactor", r4_get32(data_out_h, 12)))
+      r4_set32(data_out_h, 13, jr_obj_get_f32_bits(mt, "parametricRimLiftFactor", r4_get32(data_out_h, 13)))
+      r4_set32(data_out_h, 14, jr_obj_get_f32_bits(mt, "rimLightingMixFactor", r4_get32(data_out_h, 14)))
+      let owm = jr_obj_get_str(mt, "outlineWidthMode")
+      if owm > 0 {
+        if s_eq_lit(owm, "none") != 0 { r4_set32(data_out_h, 18, 0) }
+        else if s_eq_lit(owm, "worldCoordinates") != 0 { r4_set32(data_out_h, 18, 1) }
+        else if s_eq_lit(owm, "screenCoordinates") != 0 { r4_set32(data_out_h, 18, 2) }
+      }
+      r4_set32(data_out_h, 19, jr_obj_get_f32_bits(mt, "outlineWidthFactor", r4_get32(data_out_h, 19)))
+      let oc = jr_obj_get_lit(mt, "outlineColorFactor")
+      if oc > 0 { mtoon_read_color_into(oc, data_out_h, 20, 3) }
+    }
+  }
+  return cutoff
+}

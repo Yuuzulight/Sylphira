@@ -1,0 +1,521 @@
+// Sylphira Runelle 1.1.0: Binary GLB VRM 0.x & 1.0 Parser & Animation Player
+module vrm
+
+const GLB_MAGIC: Int = 0x46546C67     // "glTF" LE
+const GLB_CHUNK_JSON: Int = 0x4E4F534A // "JSON" LE
+const GLB_CHUNK_BIN: Int = 0x004E4942  // "BIN\0" LE
+
+const MAX_GLB_STD_BYTES: Int = 67108864   // 64 MiB
+const MAX_GLB_EXT_BYTES: Int = 120000000  // < 128 MiB Runelle heap cap
+const MAX_PRIMS_STD: Int = 64
+const MAX_PRIMS_EXT: Int = 256
+
+// VRM Session handle (48 bytes = 12 i32):
+//   [0]=scene_id (C11 slot), [1]=state (0..11), [2]=open_bits, [3]=form_bits,
+//   [4]=blink_bits, [5]=head_yaw_bits, [6]=head_pitch_bits, [7]=head_roll_bits,
+//   [8]=out_w, [9]=out_h, [10]=framing, [11]=frame_bgra_h,
+//   (extra: keep timer in separate 8-byte slot via [12] -> allocate 56 bytes!)
+//   [12]=time_ms, [13]=vrm_version (0 or 1)
+
+//@needs heap
+fn vrm_humanoid_role(name_h: Int) -> Int {
+  if name_h <= 0 { return 0 }
+  if s_eq_ci_lit(name_h, "hips") != 0 { return 1 }
+  if s_eq_ci_lit(name_h, "spine") != 0 { return 2 }
+  if s_eq_ci_lit(name_h, "chest") != 0 { return 3 }
+  if s_eq_ci_lit(name_h, "upperChest") != 0 { return 4 }
+  if s_eq_ci_lit(name_h, "neck") != 0 { return 5 }
+  if s_eq_ci_lit(name_h, "head") != 0 { return 6 }
+  if s_eq_ci_lit(name_h, "leftEye") != 0 { return 7 }
+  if s_eq_ci_lit(name_h, "rightEye") != 0 { return 8 }
+  if s_eq_ci_lit(name_h, "leftUpperArm") != 0 { return 9 }
+  if s_eq_ci_lit(name_h, "rightUpperArm") != 0 { return 10 }
+  return 0
+}
+
+//@needs heap
+fn vrm_free(vr: Int) -> Int {
+  if vr <= 0 { return 0 }
+  let sid = r4_get32(vr, 0)
+  if sid > 0 { syl_vrm_free(sid) }
+  let fh = r4_get32(vr, 11)
+  if fh > 0 { r4_free(fh) }
+  return r4_free(vr)
+}
+
+//@needs heap
+fn vrm_accessor_info(doc: Int, acc_idx: Int, out_h: Int) -> Int {
+  // out_h (16 bytes): [0]=byteOffset, [1]=byteStride, [2]=count, [3]=componentType
+  if acc_idx < 0 { return 0 }
+  let accs = jr_obj_get_lit(doc, "accessors")
+  let bvs = jr_obj_get_lit(doc, "bufferViews")
+  if accs <= 0 || bvs <= 0 { return 0 }
+  if acc_idx >= jr_arr_len(accs) { return 0 }
+  let acc = jr_arr_get(accs, acc_idx)
+  let bv_idx = jr_obj_get_i32(acc, "bufferView", -1)
+  if bv_idx < 0 || bv_idx >= jr_arr_len(bvs) { return 0 }
+  let bv = jr_arr_get(bvs, bv_idx)
+  let off = jr_obj_get_i32(bv, "byteOffset", 0) + jr_obj_get_i32(acc, "byteOffset", 0)
+  let stride = jr_obj_get_i32(bv, "byteStride", 0)
+  let cnt = jr_obj_get_i32(acc, "count", 0)
+  let ctype = jr_obj_get_i32(acc, "componentType", 0)
+  if off < 0 || cnt <= 0 { return 0 }
+  r4_set32(out_h, 0, off)
+  r4_set32(out_h, 1, stride)
+  r4_set32(out_h, 2, cnt)
+  r4_set32(out_h, 3, ctype)
+  return 1
+}
+
+//@needs heap
+fn vrm_parse_glb_bytes(glb_h: Int, extreme_limits: Int) -> Int {
+  if glb_h <= 0 { return 0 }
+  let flen = r4_len(glb_h)
+  let max_glb = if extreme_limits != 0 { MAX_GLB_EXT_BYTES } else { MAX_GLB_STD_BYTES }
+  if flen < 20 || flen > max_glb { return 0 }
+  let magic = u_read_u32_le(glb_h, 0)
+  let ver = u_read_u32_le(glb_h, 4)
+  let total = u_read_u32_le(glb_h, 8)
+  if magic != GLB_MAGIC || ver != 2 || total <= 20 || total > flen { return 0 }
+
+  let mut pos = 12
+  let mut json_h = 0
+  let mut bin_h = 0
+  while pos + 8 <= total {
+    let clen = u_read_u32_le(glb_h, pos)
+    let ctype = u_read_u32_le(glb_h, pos + 4)
+    pos = pos + 8
+    if clen < 0 || pos + clen > total {
+      if json_h > 0 { r4_free(json_h) }
+      if bin_h > 0 { r4_free(bin_h) }
+      return 0
+    }
+    if ctype == GLB_CHUNK_JSON && json_h == 0 {
+      json_h = r4_alloc(clen)
+      r4_copy(json_h, 0, glb_h, pos, clen)
+    } else if ctype == GLB_CHUNK_BIN && bin_h == 0 {
+      bin_h = r4_alloc(clen)
+      r4_copy(bin_h, 0, glb_h, pos, clen)
+    }
+    pos = pos + clen
+  }
+  if json_h <= 0 {
+    if bin_h > 0 { r4_free(bin_h) }
+    return 0
+  }
+  // Trim trailing padding spaces / NULs from GLB JSON chunk
+  let mut jlen = r4_len(json_h)
+  while jlen > 0 && (r4_get8(json_h, jlen - 1) == 32 || r4_get8(json_h, jlen - 1) == 0) {
+    jlen = jlen - 1
+  }
+  let jtrim = r4_alloc(jlen)
+  r4_copy(jtrim, 0, json_h, 0, jlen)
+  r4_free(json_h)
+  let doc = jr_parse(jtrim)
+  r4_free(jtrim)
+  if jr_is_err(doc) != 0 || jr_kind(doc) != JR_OBJ {
+    jr_free(doc)
+    if bin_h > 0 { r4_free(bin_h) }
+    return 0
+  }
+
+  // Detect VRM 0.x vs VRM 1.0
+  let mut is_vrm0 = 0
+  let exts = jr_obj_get_lit(doc, "extensions")
+  let mut vrm0_obj = 0
+  let mut vrm1_obj = 0
+  let mut sb1_obj = 0
+  if exts > 0 {
+    vrm0_obj = jr_obj_get_lit(exts, "VRM")
+    vrm1_obj = jr_obj_get_lit(exts, "VRMC_vrm")
+    sb1_obj = jr_obj_get_lit(exts, "VRMC_springBone")
+    if vrm0_obj > 0 && vrm1_obj == 0 { is_vrm0 = 1 }
+  }
+
+  let nodes_arr = jr_obj_get_lit(doc, "nodes")
+  let nnodes = if nodes_arr > 0 { jr_arr_len(nodes_arr) } else { 0 }
+  let sid = syl_vrm_scene_new(is_vrm0, 256, 256, u_max(nnodes, 16))
+  if sid <= 0 {
+    jr_free(doc)
+    if bin_h > 0 { r4_free(bin_h) }
+    return 0
+  }
+
+  // Materials
+  let mats_arr = jr_obj_get_lit(doc, "materials")
+  let mdata = r4_alloc(96)
+  if mats_arr > 0 {
+    let nm = u_min(jr_arr_len(mats_arr), 128)
+    let mut mi = 0
+    while mi < nm {
+      let cutoff = mtoon_parse_mat(jr_arr_get(mats_arr, mi), mdata)
+      syl_vrm_set_mat(sid, mi, mdata, -1, cutoff)
+      mi = mi + 1
+    }
+  }
+  r4_free(mdata)
+
+  // Nodes + humanoid bone roles
+  let ndata = r4_alloc(40)
+  let zero = syl_f32_from_i32(0)
+  let one = syl_f32_from_i32(1)
+  if nodes_arr > 0 {
+    let mut ni = 0
+    while ni < nnodes {
+      let nd = jr_arr_get(nodes_arr, ni)
+      r4_set32(ndata, 0, zero); r4_set32(ndata, 1, zero); r4_set32(ndata, 2, zero)
+      r4_set32(ndata, 3, zero); r4_set32(ndata, 4, zero); r4_set32(ndata, 5, zero); r4_set32(ndata, 6, one)
+      r4_set32(ndata, 7, one); r4_set32(ndata, 8, one); r4_set32(ndata, 9, one)
+      let tr = jr_obj_get_lit(nd, "translation")
+      if tr > 0 && jr_arr_len(tr) >= 3 {
+        r4_set32(ndata, 0, jr_num_f32_bits(jr_arr_get(tr, 0), zero))
+        r4_set32(ndata, 1, jr_num_f32_bits(jr_arr_get(tr, 1), zero))
+        r4_set32(ndata, 2, jr_num_f32_bits(jr_arr_get(tr, 2), zero))
+      }
+      let rot = jr_obj_get_lit(nd, "rotation")
+      if rot > 0 && jr_arr_len(rot) >= 4 {
+        r4_set32(ndata, 3, jr_num_f32_bits(jr_arr_get(rot, 0), zero))
+        r4_set32(ndata, 4, jr_num_f32_bits(jr_arr_get(rot, 1), zero))
+        r4_set32(ndata, 5, jr_num_f32_bits(jr_arr_get(rot, 2), zero))
+        r4_set32(ndata, 6, jr_num_f32_bits(jr_arr_get(rot, 3), one))
+      }
+      let sc = jr_obj_get_lit(nd, "scale")
+      if sc > 0 && jr_arr_len(sc) >= 3 {
+        r4_set32(ndata, 7, jr_num_f32_bits(jr_arr_get(sc, 0), one))
+        r4_set32(ndata, 8, jr_num_f32_bits(jr_arr_get(sc, 1), one))
+        r4_set32(ndata, 9, jr_num_f32_bits(jr_arr_get(sc, 2), one))
+      }
+      let role = vrm_humanoid_role(jr_obj_get_str(nd, "name"))
+      syl_vrm_set_node(sid, ni, -1, role, ndata)
+      ni = ni + 1
+    }
+    // Second pass: parent links + explicit humanoid roles
+    ni = 0
+    while ni < nnodes {
+      let nd = jr_arr_get(nodes_arr, ni)
+      let ch = jr_obj_get_lit(nd, "children")
+      if ch > 0 {
+        let mut ci = 0
+        while ci < jr_arr_len(ch) {
+          let cnode = jr_arr_get(ch, ci)
+          if jr_kind(cnode) == JR_NUM && r4_get32(cnode, 3) != 0 {
+            let cid = r4_get32(cnode, 2)
+            if cid >= 0 && cid < nnodes {
+              syl_vrm_set_node(sid, cid, ni, -1, 0)
+            }
+          }
+          ci = ci + 1
+        }
+      }
+      ni = ni + 1
+    }
+  }
+  r4_free(ndata)
+
+  // VRM 0.x humanoid bones
+  if vrm0_obj > 0 {
+    let hum = jr_obj_get_lit(vrm0_obj, "humanoid")
+    if hum > 0 {
+      let hb = jr_obj_get_lit(hum, "humanBones")
+      if hb > 0 {
+        let mut hi = 0
+        while hi < jr_arr_len(hb) {
+          let item = jr_arr_get(hb, hi)
+          let bname = jr_obj_get_str(item, "bone")
+          let nidx = jr_obj_get_i32(item, "node", -1)
+          let role = vrm_humanoid_role(bname)
+          if nidx >= 0 && nidx < nnodes && role > 0 {
+            syl_vrm_set_node(sid, nidx, -2, role, 0)
+          }
+          hi = hi + 1
+        }
+      }
+    }
+  }
+
+  // VRM 1.0 humanoid bones
+  if vrm1_obj > 0 {
+    let hum1 = jr_obj_get_lit(vrm1_obj, "humanoid")
+    if hum1 > 0 {
+      let hb1 = jr_obj_get_lit(hum1, "humanBones")
+      if hb1 > 0 && jr_kind(hb1) == JR_OBJ {
+        let mut hi = 0
+        while hi < jr_obj_len(hb1) {
+          let bkey = jr_obj_key_at(hb1, hi)
+          let bval = jr_obj_val_at(hb1, hi)
+          let nidx = jr_obj_get_i32(bval, "node", -1)
+          let role = vrm_humanoid_role(bkey)
+          if nidx >= 0 && nidx < nnodes && role > 0 {
+            syl_vrm_set_node(sid, nidx, -2, role, 0)
+          }
+          hi = hi + 1
+        }
+      }
+    }
+  }
+
+  // Meshes & primitives from BIN chunk
+  let meshes_arr = jr_obj_get_lit(doc, "meshes")
+  let max_prims = if extreme_limits != 0 { MAX_PRIMS_EXT } else { MAX_PRIMS_STD }
+  let spec = r4_alloc(64)
+  let acc = r4_alloc(16)
+  let mut prim_idx = 0
+  let mut total_tris = 0
+  if meshes_arr > 0 && bin_h > 0 {
+    let mut mi = 0
+    while mi < jr_arr_len(meshes_arr) && prim_idx < max_prims {
+      let mesh = jr_arr_get(meshes_arr, mi)
+      let prims = jr_obj_get_lit(mesh, "primitives")
+      if prims > 0 {
+        let mut pi = 0
+        while pi < jr_arr_len(prims) && prim_idx < max_prims {
+          let pr = jr_arr_get(prims, pi)
+          let attrs = jr_obj_get_lit(pr, "attributes")
+          let pos_a = if attrs > 0 { jr_obj_get_i32(attrs, "POSITION", -1) } else { -1 }
+          if pos_a >= 0 && vrm_accessor_info(doc, pos_a, acc) != 0 {
+            let mut k = 0
+            while k < 16 { r4_set32(spec, k, -1); k = k + 1 }
+            r4_set32(spec, 0, r4_get32(acc, 0))
+            r4_set32(spec, 1, r4_get32(acc, 1))
+            let vc = r4_get32(acc, 2)
+            r4_set32(spec, 2, vc)
+            r4_set32(spec, 15, prim_idx)
+
+            let na = jr_obj_get_i32(attrs, "NORMAL", -1)
+            if na >= 0 && vrm_accessor_info(doc, na, acc) != 0 {
+              r4_set32(spec, 3, r4_get32(acc, 0))
+              r4_set32(spec, 4, r4_get32(acc, 1))
+            }
+            let ua = jr_obj_get_i32(attrs, "TEXCOORD_0", -1)
+            if ua >= 0 && vrm_accessor_info(doc, ua, acc) != 0 {
+              r4_set32(spec, 5, r4_get32(acc, 0))
+              r4_set32(spec, 6, r4_get32(acc, 1))
+            }
+            let ja = jr_obj_get_i32(attrs, "JOINTS_0", -1)
+            if ja >= 0 && vrm_accessor_info(doc, ja, acc) != 0 {
+              r4_set32(spec, 7, r4_get32(acc, 0))
+              r4_set32(spec, 8, r4_get32(acc, 3))
+              r4_set32(spec, 9, r4_get32(acc, 1))
+            }
+            let wa = jr_obj_get_i32(attrs, "WEIGHTS_0", -1)
+            if wa >= 0 && vrm_accessor_info(doc, wa, acc) != 0 {
+              r4_set32(spec, 10, r4_get32(acc, 0))
+              r4_set32(spec, 11, r4_get32(acc, 1))
+            }
+            let ia = jr_obj_get_i32(pr, "indices", -1)
+            if ia >= 0 && vrm_accessor_info(doc, ia, acc) != 0 {
+              r4_set32(spec, 12, r4_get32(acc, 0))
+              r4_set32(spec, 13, r4_get32(acc, 3))
+              r4_set32(spec, 14, r4_get32(acc, 2))
+            }
+            let mat_i = jr_obj_get_i32(pr, "material", 0)
+            let added = syl_vrm_add_mesh_from_bin(sid, bin_h, spec, mat_i)
+            if added > 0 { total_tris = total_tris + added }
+
+            // Morph targets (POSITION deltas)
+            let tgs = jr_obj_get_lit(pr, "targets")
+            if tgs > 0 {
+              let mut ti = 0
+              while ti < jr_arr_len(tgs) {
+                let tg = jr_arr_get(tgs, ti)
+                let mpa = jr_obj_get_i32(tg, "POSITION", -1)
+                if mpa >= 0 && vrm_accessor_info(doc, mpa, acc) != 0 {
+                  syl_vrm_add_morph_from_bin(sid, bin_h, prim_idx, ti, r4_get32(acc, 0), u_min(vc, r4_get32(acc, 2)))
+                }
+                ti = ti + 1
+              }
+            }
+            prim_idx = prim_idx + 1
+          }
+          pi = pi + 1
+        }
+      }
+      mi = mi + 1
+    }
+  }
+  r4_free(spec)
+  r4_free(acc)
+
+  // VRM 0.x blendShapeMaster expressions
+  if vrm0_obj > 0 {
+    let bsm = jr_obj_get_lit(vrm0_obj, "blendShapeMaster")
+    if bsm > 0 {
+      let gs = jr_obj_get_lit(bsm, "blendShapeGroups")
+      if gs > 0 {
+        let mut gi = 0
+        while gi < jr_arr_len(gs) {
+          let g = jr_arr_get(gs, gi)
+          let slot = expr_slot_from_name(jr_obj_get_str(g, "presetName"))
+          let is_bin = jr_obj_get_bool(g, "isBinary", 0)
+          if slot >= 0 {
+            let binds = jr_obj_get_lit(g, "binds")
+            if binds > 0 {
+              let mut bi = 0
+              while bi < jr_arr_len(binds) {
+                let bd = jr_arr_get(binds, bi)
+                let m_i = jr_obj_get_i32(bd, "mesh", 0)
+                let t_i = jr_obj_get_i32(bd, "index", 0)
+                let w_pct = jr_obj_get_f32_bits(bd, "weight", syl_f32_from_i32(100))
+                let w_norm = if syl_f32_to_i32_scaled(w_pct, 1) > 1 { one } else { w_pct }
+                syl_vrm_set_expr_bind(sid, slot, m_i, t_i, w_norm, is_bin)
+                bi = bi + 1
+              }
+            }
+          }
+          gi = gi + 1
+        }
+      }
+    }
+    // VRM 0.x secondaryAnimation springBones
+    let sa = jr_obj_get_lit(vrm0_obj, "secondaryAnimation")
+    if sa > 0 {
+      let bgs = jr_obj_get_lit(sa, "boneGroups")
+      if bgs > 0 {
+        let mut bi = 0
+        while bi < jr_arr_len(bgs) {
+          let bg = jr_arr_get(bgs, bi)
+          let stiff = jr_obj_get_f32_bits(bg, "stiffiness", mtoon_lit_f32_bits("0.7"))
+          let drag = jr_obj_get_f32_bits(bg, "dragForce", mtoon_lit_f32_bits("0.35"))
+          let grav = jr_obj_get_f32_bits(bg, "gravityPower", mtoon_lit_f32_bits("0.2"))
+          let hrad = jr_obj_get_f32_bits(bg, "hitRadius", mtoon_lit_f32_bits("0.02"))
+          let bones = jr_obj_get_lit(bg, "bones")
+          if bones > 0 {
+            let mut ki = 0
+            while ki < jr_arr_len(bones) {
+              let bn = jr_arr_get(bones, ki)
+              if jr_kind(bn) == JR_NUM && r4_get32(bn, 3) != 0 {
+                syl_vrm_add_spring(sid, r4_get32(bn, 2), stiff, drag, grav, hrad, 0)
+              }
+              ki = ki + 1
+            }
+          }
+          bi = bi + 1
+        }
+      }
+    }
+  }
+
+  // VRM 1.0 VRMC_springBone
+  if sb1_obj > 0 {
+    let sp_arr = jr_obj_get_lit(sb1_obj, "springs")
+    if sp_arr > 0 {
+      let mut si = 0
+      while si < jr_arr_len(sp_arr) {
+        let sp = jr_arr_get(sp_arr, si)
+        let js = jr_obj_get_lit(sp, "joints")
+        if js > 0 {
+          let mut ji = 0
+          while ji < jr_arr_len(js) {
+            let jt = jr_arr_get(js, ji)
+            let nidx = jr_obj_get_i32(jt, "node", -1)
+            let stiff = jr_obj_get_f32_bits(jt, "stiffness", mtoon_lit_f32_bits("0.7"))
+            let drag = jr_obj_get_f32_bits(jt, "dragForce", mtoon_lit_f32_bits("0.35"))
+            let grav = jr_obj_get_f32_bits(jt, "gravityPower", mtoon_lit_f32_bits("0.2"))
+            let hrad = jr_obj_get_f32_bits(jt, "hitRadius", mtoon_lit_f32_bits("0.02"))
+            if nidx >= 0 && nidx < nnodes {
+              syl_vrm_add_spring(sid, nidx, stiff, drag, grav, hrad, 0)
+            }
+            ji = ji + 1
+          }
+        }
+        si = si + 1
+      }
+    }
+  }
+
+  jr_free(doc)
+  if bin_h > 0 { r4_free(bin_h) }
+  if total_tris <= 0 {
+    syl_vrm_free(sid)
+    return 0
+  }
+  return sid
+}
+
+//@needs heap
+fn vrm_wrap_session(sid: Int, out_w: Int, out_h: Int, framing: Int) -> Int {
+  let vr = r4_alloc(56)
+  r4_set32(vr, 0, sid)
+  r4_set32(vr, 1, ST_IDLE)
+  r4_set32(vr, 2, 0)
+  r4_set32(vr, 3, 0)
+  r4_set32(vr, 4, 0)
+  r4_set32(vr, 5, 0)
+  r4_set32(vr, 6, 0)
+  r4_set32(vr, 7, 0)
+  r4_set32(vr, 8, out_w)
+  r4_set32(vr, 9, out_h)
+  r4_set32(vr, 10, framing)
+  r4_set32(vr, 11, if out_w > 0 && out_h > 0 { r4_alloc(out_w * out_h * 4) } else { 0 })
+  r4_set32(vr, 12, 0)
+  r4_set32(vr, 13, 1)
+  return vr
+}
+
+//@needs heap
+fn vrm_open_file(canon_path: Int, out_w: Int, out_h: Int, framing: Int, extreme_limits: Int) -> Int {
+  let max_glb = if extreme_limits != 0 { MAX_GLB_EXT_BYTES } else { MAX_GLB_STD_BYTES }
+  let glb_h = syl_file_read_max(canon_path, max_glb)
+  if glb_h <= 0 { return 0 }
+  let sid = vrm_parse_glb_bytes(glb_h, extreme_limits)
+  r4_free(glb_h)
+  if sid <= 0 { return 0 }
+  let vr = vrm_wrap_session(sid, out_w, out_h, framing)
+  let pose = r4_alloc(32)
+  syl_vrm_step(sid, pose, 0)
+  r4_free(pose)
+  return vr
+}
+
+//@needs heap
+fn vrm_open_procedural(out_w: Int, out_h: Int, framing: Int) -> Int {
+  let sid = syl_vrm_scene_new(0, 1024, 1536, 16)
+  if sid <= 0 { return 0 }
+  syl_vrm_build_procedural(sid)
+  let vr = vrm_wrap_session(sid, out_w, out_h, framing)
+  let pose = r4_alloc(32)
+  syl_vrm_step(sid, pose, 0)
+  r4_free(pose)
+  return vr
+}
+
+//@needs heap
+fn vrm_step(vr: Int, dt_ms: Int) -> Int {
+  let t = r4_get32(vr, 12) + dt_ms
+  r4_set32(vr, 12, t)
+  let pose = r4_alloc(32)
+  r4_set32(pose, 0, r4_get32(vr, 1))
+  r4_set32(pose, 1, r4_get32(vr, 2))
+  r4_set32(pose, 2, r4_get32(vr, 3))
+  let mut blink = r4_get32(vr, 4)
+  let cyc = t % 4200
+  if cyc >= 4040 && blink == 0 { blink = syl_f32_from_i32(1) }
+  r4_set32(pose, 3, blink)
+  r4_set32(pose, 4, r4_get32(vr, 5))
+  r4_set32(pose, 5, r4_get32(vr, 6))
+  r4_set32(pose, 6, r4_get32(vr, 7))
+  let b_s = buf_new()
+  let mut frac = (t % 3000) * 1000 / 3000
+  if frac > 500 { frac = 1000 - frac }
+  let br_milli = frac * 2
+  buf_push_i32(b_s, br_milli / 1000)
+  buf_push_byte(b_s, 46)
+  let bf = br_milli % 1000
+  if bf < 100 { buf_push_byte(b_s, 48) }
+  if bf < 10 { buf_push_byte(b_s, 48) }
+  buf_push_i32(b_s, bf)
+  let bs = buf_to_str(b_s)
+  buf_free(b_s)
+  r4_set32(pose, 7, syl_f32_parse(bs))
+  r4_free(bs)
+  syl_vrm_step(r4_get32(vr, 0), pose, dt_ms)
+  r4_free(pose)
+  return 1
+}
+
+//@needs heap
+fn vrm_prepare_frame(vr: Int) -> Int {
+  let fh = r4_get32(vr, 11)
+  syl_vrm_render(r4_get32(vr, 0), fh, r4_get32(vr, 8), r4_get32(vr, 9), r4_get32(vr, 10))
+  return fh
+}

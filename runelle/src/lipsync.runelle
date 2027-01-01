@@ -1,0 +1,163 @@
+// Sylphira Runelle 1.1.0: LipSync & PCM RMS/Formant Viseme Estimator
+module lipsync
+
+export const VISEME_SIL: Int = 0
+export const VISEME_AA: Int = 1
+export const VISEME_IH: Int = 2
+export const VISEME_OU: Int = 3
+export const VISEME_EE: Int = 4
+export const VISEME_OH: Int = 5
+
+// Handle layout (16 bytes):
+//   [0]=open_q16 (0..65536), [1]=form_q16 (-65536..65536),
+//   [2]=viseme (0..5), [3]=dsp_state_h (8 bytes, owned)
+//@needs heap
+fn lipsync_new() -> Int {
+  let ls = r4_alloc(16)
+  let st = r4_alloc(8)
+  r4_set32(ls, 0, 0)
+  r4_set32(ls, 1, 0)
+  r4_set32(ls, 2, VISEME_SIL)
+  r4_set32(ls, 3, st)
+  return ls
+}
+
+//@needs heap
+fn lipsync_free(ls: Int) -> Int {
+  if ls <= 0 { return 0 }
+  let st = r4_get32(ls, 3)
+  if st > 0 { r4_free(st) }
+  return r4_free(ls)
+}
+
+//@needs heap
+fn lipsync_open_q16(ls: Int) -> Int {
+  return r4_get32(ls, 0)
+}
+
+//@needs heap
+fn lipsync_form_q16(ls: Int) -> Int {
+  return r4_get32(ls, 1)
+}
+
+//@needs heap
+fn lipsync_viseme(ls: Int) -> Int {
+  return r4_get32(ls, 2)
+}
+
+//@needs heap
+fn lipsync_open_f32_bits(ls: Int) -> Int {
+  let q = r4_get32(ls, 0)
+  let s = buf_new()
+  let whole = q / 65536
+  let frac = ((q - whole * 65536) * 1000) / 65536
+  buf_push_i32(s, whole)
+  buf_push_byte(s, 46)
+  if frac < 100 { buf_push_byte(s, 48) }
+  if frac < 10 { buf_push_byte(s, 48) }
+  buf_push_i32(s, frac)
+  let st = buf_to_str(s)
+  buf_free(s)
+  let bits = syl_f32_parse(st)
+  r4_free(st)
+  return bits
+}
+
+//@needs heap
+fn lipsync_form_f32_bits(ls: Int) -> Int {
+  let mut q = r4_get32(ls, 1)
+  let s = buf_new()
+  if q < 0 {
+    buf_push_byte(s, 45)
+    q = -q
+  }
+  let whole = q / 65536
+  let frac = ((q - whole * 65536) * 1000) / 65536
+  buf_push_i32(s, whole)
+  buf_push_byte(s, 46)
+  if frac < 100 { buf_push_byte(s, 48) }
+  if frac < 10 { buf_push_byte(s, 48) }
+  buf_push_i32(s, frac)
+  let st = buf_to_str(s)
+  buf_free(s)
+  let bits = syl_f32_parse(st)
+  r4_free(st)
+  return bits
+}
+
+// Returns 1 if changed, 0 otherwise. Clamps open to [0..1] and form to [-1..1]; NaN -> 0.
+//@needs heap
+fn lipsync_set_f32_bits(ls: Int, open_bits: Int, form_bits: Int) -> Int {
+  let zero = syl_f32_from_i32(0)
+  let one = syl_f32_from_i32(1)
+  let neg_one = syl_f32_from_i32(-1)
+  let co = syl_f32_clamp(open_bits, zero, one)
+  let cf = syl_f32_clamp(form_bits, neg_one, one)
+  let oq = u_clamp(syl_f32_to_i32_scaled(co, 65536), 0, 65536)
+  let fq = u_clamp(syl_f32_to_i32_scaled(cf, 65536), -65536, 65536)
+  let prev_o = r4_get32(ls, 0)
+  let prev_f = r4_get32(ls, 1)
+  r4_set32(ls, 0, oq)
+  r4_set32(ls, 1, fq)
+  let mut vis = VISEME_SIL
+  if oq >= 13107 {
+    if fq > 26214 { vis = VISEME_IH }
+    else if fq > 6553 { vis = VISEME_EE }
+    else if fq < -26214 { vis = VISEME_OU }
+    else if fq < -6553 { vis = VISEME_OH }
+    else { vis = VISEME_AA }
+  }
+  r4_set32(ls, 2, vis)
+  if prev_o != oq || prev_f != fq { return 1 }
+  return 0
+}
+
+// Analyzes signed 16-bit-range PCM samples (stored as int32 per sample) using
+// Runelle's stdlib audio_dsp (RMS energy + radix-2 FFT formant band ratios).
+//@needs heap
+fn lipsync_process_pcm(ls: Int, pcm_i32_h: Int, n: Int, sample_rate: Int) -> Int {
+  if ls <= 0 || pcm_i32_h <= 0 || n <= 0 { return 0 }
+  let st = r4_get32(ls, 3)
+  let _ = dsp_lipsync_step(st, pcm_i32_h, n, sample_rate)
+  let oq = u_clamp(r4_get32(st, 0), 0, 65536)
+  let fq = u_clamp(r4_get32(st, 1), -65536, 65536)
+  r4_set32(ls, 0, oq)
+  r4_set32(ls, 1, fq)
+  let mut vis = VISEME_SIL
+  if oq >= 9830 {
+    // Determine dominant formant band via FFT when n is a power of two >= 16.
+    let mut fft_n = 1
+    while fft_n * 2 <= n && fft_n < 256 { fft_n = fft_n * 2 }
+    if fft_n >= 16 {
+      let mag = dsp_fft_mag(pcm_i32_h, fft_n)
+      if mag > 0 {
+        let half = fft_n / 2
+        let mut e_low = 0
+        let mut e_mid = 0
+        let mut e_high = 0
+        let mut i = 1
+        while i < half {
+          let m = r4_get32(mag, i)
+          if i < half / 4 { e_low = e_low + m }
+          else if i < (half * 3) / 4 { e_mid = e_mid + m }
+          else { e_high = e_high + m }
+          i = i + 1
+        }
+        r4_free(mag)
+        if e_low >= e_mid && e_low >= e_high {
+          vis = if fq < -16384 { VISEME_OU } else { VISEME_OH }
+        } else if e_mid >= e_high {
+          vis = if oq > 32768 { VISEME_AA } else { VISEME_EE }
+        } else {
+          vis = VISEME_IH
+        }
+      }
+    } else {
+      if fq > 19660 { vis = VISEME_IH }
+      else if fq < -19660 { vis = VISEME_OU }
+      else { vis = VISEME_AA }
+    }
+  }
+  r4_set32(ls, 2, vis)
+  return vis
+}

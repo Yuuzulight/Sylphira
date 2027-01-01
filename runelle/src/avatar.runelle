@@ -1,0 +1,566 @@
+// Sylphira Runelle 1.1.0: AvatarState, Arbiter & Multi-State Animated Sprite Loader
+module avatar
+
+export const ST_IDLE: Int = 0
+export const ST_TALKING: Int = 1
+export const ST_EXCITED: Int = 2
+export const ST_SAD: Int = 3
+export const ST_ANGRY: Int = 4
+export const ST_DISGUSTED: Int = 5
+export const ST_THINKING: Int = 6
+export const ST_WORKING: Int = 7
+export const ST_WAITING: Int = 8
+export const ST_DONE: Int = 9
+export const ST_DREAMING: Int = 10
+export const ST_LISTENING: Int = 11
+
+export const FRAME_FULL: Int = 0
+export const FRAME_WAIST: Int = 1
+export const FRAME_BUST: Int = 2
+
+export const SPRITE_ERR_INVALID_PATH: Int = 1
+export const SPRITE_ERR_OPEN_FAILED: Int = 2
+export const SPRITE_ERR_PIXEL_BUDGET: Int = 3
+
+const MAX_SPRITE_SIDE: Int = 4096
+const MAX_SPRITE_PIXELS: Int = 25165824 // 24 * 1024 * 1024
+const MOUTH_OPEN_Q16: Int = 19661     // 0.30
+const MOUTH_CLOSE_Q16: Int = 9830     // 0.15
+const DONE_HOLD_MS: Int = 1200
+
+//@needs heap
+fn state_name(st: Int) -> Int {
+  if st == ST_IDLE { return "idle" }
+  if st == ST_TALKING { return "talking" }
+  if st == ST_EXCITED { return "excited" }
+  if st == ST_SAD { return "sad" }
+  if st == ST_ANGRY { return "angry" }
+  if st == ST_DISGUSTED { return "disgusted" }
+  if st == ST_THINKING { return "thinking" }
+  if st == ST_WORKING { return "working" }
+  if st == ST_WAITING { return "waiting" }
+  if st == ST_DONE { return "done" }
+  if st == ST_DREAMING { return "dreaming" }
+  if st == ST_LISTENING { return "listening" }
+  return "idle"
+}
+
+//@needs heap
+fn state_from_name(s: Int) -> Int {
+  if s <= 0 { return -1 }
+  if s_eq_lit(s, "idle") != 0 { return ST_IDLE }
+  if s_eq_lit(s, "talking") != 0 { return ST_TALKING }
+  if s_eq_lit(s, "excited") != 0 { return ST_EXCITED }
+  if s_eq_lit(s, "sad") != 0 { return ST_SAD }
+  if s_eq_lit(s, "angry") != 0 { return ST_ANGRY }
+  if s_eq_lit(s, "disgusted") != 0 { return ST_DISGUSTED }
+  if s_eq_lit(s, "thinking") != 0 { return ST_THINKING }
+  if s_eq_lit(s, "working") != 0 { return ST_WORKING }
+  if s_eq_lit(s, "waiting") != 0 { return ST_WAITING }
+  if s_eq_lit(s, "done") != 0 { return ST_DONE }
+  if s_eq_lit(s, "dreaming") != 0 { return ST_DREAMING }
+  if s_eq_lit(s, "listening") != 0 { return ST_LISTENING }
+  return -1
+}
+
+//@needs heap
+fn framing_from_name(s: Int) -> Int {
+  if s <= 0 { return -1 }
+  if s_eq_lit(s, "full") != 0 { return FRAME_FULL }
+  if s_eq_lit(s, "waist") != 0 { return FRAME_WAIST }
+  if s_eq_lit(s, "bust") != 0 { return FRAME_BUST }
+  return -1
+}
+
+//@pure
+fn state_is_speech(st: Int) -> Int {
+  if st == ST_TALKING || st == ST_EXCITED || st == ST_SAD || st == ST_ANGRY || st == ST_DISGUSTED {
+    return 1
+  }
+  return 0
+}
+
+//@pure
+fn state_rank(st: Int) -> Int {
+  if st == ST_IDLE { return 0 }
+  if st == ST_LISTENING { return 1 }
+  if st == ST_DREAMING { return 2 }
+  if st == ST_DONE { return 3 }
+  if st == ST_WAITING { return 4 }
+  if st == ST_THINKING { return 5 }
+  if st == ST_WORKING { return 6 }
+  return 10
+}
+
+//@pure
+fn state_min_ms(st: Int) -> Int {
+  if st == ST_DREAMING { return 2000 }
+  if st == ST_DONE { return DONE_HOLD_MS }
+  if st == ST_WAITING { return 1500 }
+  if st == ST_THINKING { return 800 }
+  if st == ST_WORKING { return 1000 }
+  return 0
+}
+
+// --- Arbiter ---
+// Handle (24 bytes): [0]=active_mask, [1]=speech (-1 none), [2]=done_until_ms,
+//                    [3]=shown_since_ms, [4]=shown, [5]=has_shown
+//@needs heap
+fn arbiter_new() -> Int {
+  let a = r4_alloc(24)
+  r4_set32(a, 0, 0)
+  r4_set32(a, 1, -1)
+  r4_set32(a, 2, -1)
+  r4_set32(a, 3, 0)
+  r4_set32(a, 4, ST_IDLE)
+  r4_set32(a, 5, 0)
+  return a
+}
+
+//@needs heap
+fn arbiter_free(a: Int) -> Int {
+  if a <= 0 { return 0 }
+  return r4_free(a)
+}
+
+//@needs heap
+fn arbiter_shown(a: Int) -> Int {
+  return r4_get32(a, 4)
+}
+
+//@needs heap
+fn arbiter_set_speech(a: Int, st: Int) -> Int {
+  if state_is_speech(st) != 0 {
+    r4_set32(a, 1, st)
+  } else {
+    r4_set32(a, 1, -1)
+  }
+  return 0
+}
+
+//@needs heap
+fn arbiter_set_activity(a: Int, st: Int, on: Int) -> Int {
+  if state_is_speech(st) != 0 || st == ST_IDLE || st == ST_DONE || st < 0 || st > 11 {
+    return 0
+  }
+  let bit = 1 << st
+  let mask = r4_get32(a, 0)
+  if on != 0 {
+    r4_set32(a, 0, mask | bit)
+  } else {
+    r4_set32(a, 0, mask & (bit ^ -1))
+  }
+  return 0
+}
+
+//@needs heap
+fn arbiter_pulse_done(a: Int, now_ms: Int) -> Int {
+  r4_set32(a, 2, now_ms + DONE_HOLD_MS)
+  return 0
+}
+
+//@needs heap
+fn arbiter_desired(a: Int, now_ms: Int) -> Int {
+  let sp = r4_get32(a, 1)
+  if sp >= 0 { return sp }
+  let done_until = r4_get32(a, 2)
+  let mut best = if done_until >= 0 && now_ms < done_until { ST_DONE } else { ST_IDLE }
+  let mut best_rank = state_rank(best)
+  let mask = r4_get32(a, 0)
+  let mut s = 0
+  while s < 12 {
+    if (mask & (1 << s)) != 0 {
+      let rk = state_rank(s)
+      if rk > best_rank {
+        best = s
+        best_rank = rk
+      }
+    }
+    s = s + 1
+  }
+  return best
+}
+
+//@needs heap
+fn arbiter_resolve(a: Int, now_ms: Int) -> Int {
+  let desired = arbiter_desired(a, now_ms)
+  let shown = r4_get32(a, 4)
+  if desired == shown && r4_get32(a, 5) != 0 { return 0 }
+  let shown_rank = state_rank(shown)
+  let shown_min = state_min_ms(shown)
+  let held = u_elapsed_ms(r4_get32(a, 3), now_ms)
+  if r4_get32(a, 5) != 0 && state_rank(desired) < shown_rank && held < shown_min {
+    return 0
+  }
+  r4_set32(a, 4, desired)
+  r4_set32(a, 3, now_ms)
+  r4_set32(a, 5, 1)
+  return 1
+}
+
+// --- Sprite / Animated Image Avatar (PNG, APNG, GIF87a/89a, WebP VP8L) ---
+// Handle (64 bytes = 16 i32):
+//   [0]=is_static, [1]=state, [2]=mouth_open, [3]=blink_on,
+//   [4]=dirty, [5]=out_w, [6]=out_h, [7]=framing,
+//   [8]=slots_vec (24 anim ids: 0..11 normal, 12..23 talking),
+//   [9]=blink_aid (0 if none), [10]=src_w, [11]=src_h,
+//   [12]=frame_bgra_h, [13]=blink_timer_ms,
+//   [14]=anim_frame_idx, [15]=anim_elapsed_ms
+
+//@needs heap
+fn sprite_free(sp: Int) -> Int {
+  if sp <= 0 { return 0 }
+  let slots = r4_get32(sp, 8)
+  if slots > 0 {
+    let mut i = 0
+    while i < vec_len(slots) {
+      let aid = vec_get(slots, i)
+      if aid > 0 { syl_anim_free(aid) }
+      i = i + 1
+    }
+    vec_free(slots)
+  }
+  let ba = r4_get32(sp, 9)
+  if ba > 0 { syl_anim_free(ba) }
+  let fh = r4_get32(sp, 12)
+  if fh > 0 { r4_free(fh) }
+  return r4_free(sp)
+}
+
+//@needs heap
+fn sprite_slot_name(st: Int, talking: Int) -> Int {
+  let base = state_name(st)
+  if talking == 0 {
+    let b = buf_new()
+    buf_push_str(b, base)
+    r4_free(base)
+    bp_lit(b, ".png")
+    let out = buf_to_str(b)
+    buf_free(b)
+    return out
+  }
+  let b = buf_new()
+  buf_push_str(b, base)
+  r4_free(base)
+  bp_lit(b, "-talking.png")
+  let out = buf_to_str(b)
+  buf_free(b)
+  return out
+}
+
+//@needs heap
+fn sprite_is_single_supported(path_h: Int) -> Int {
+  if s_ends_ci_lit(path_h, ".png") != 0 { return 1 }
+  if s_ends_ci_lit(path_h, ".apng") != 0 { return 1 }
+  if s_ends_ci_lit(path_h, ".gif") != 0 { return 1 }
+  if s_ends_ci_lit(path_h, ".webp") != 0 { return 1 }
+  return 0
+}
+
+//@needs heap
+fn sprite_open(canon_path: Int, out_w: Int, out_h: Int, framing: Int, err_box: Int) -> Int {
+  let slots = vec_new()
+  let mut i = 0
+  while i < 24 {
+    vec_push(slots, 0)
+    i = i + 1
+  }
+  let wh = r4_alloc(8)
+  let mut is_static = 0
+  let mut src_w = 0
+  let mut src_h = 0
+  let mut blink_aid = 0
+
+  if syl_path_is_dir(canon_path) != 0 {
+    // Budget check across all known sprite files
+    let mut total_px = 0
+    let mut st = 0
+    while st < 12 {
+      let max_t = if st == ST_IDLE || st == ST_TALKING { 1 } else { 2 }
+      let mut t = 0
+      while t < max_t {
+        let fname = sprite_slot_name(st, t)
+        let fpath = s_path_join(canon_path, fname)
+        r4_free(fname)
+        if syl_path_exists(fpath) != 0 {
+          if syl_path_is_file(fpath) == 0 {
+            r4_free(fpath); r4_free(wh); vec_free(slots)
+            r4_set32(err_box, 0, SPRITE_ERR_INVALID_PATH)
+            return 0
+          }
+          let prc = syl_img_peek_size(fpath, wh)
+          if prc == -2 {
+            r4_free(fpath); r4_free(wh); vec_free(slots)
+            r4_set32(err_box, 0, SPRITE_ERR_PIXEL_BUDGET)
+            return 0
+          }
+          if prc != 0 {
+            r4_free(fpath); r4_free(wh); vec_free(slots)
+            r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+            return 0
+          }
+          let pw = r4_get32(wh, 0)
+          let ph = r4_get32(wh, 1)
+          if pw <= 0 || ph <= 0 || pw > MAX_SPRITE_SIDE || ph > MAX_SPRITE_SIDE {
+            r4_free(fpath); r4_free(wh); vec_free(slots)
+            r4_set32(err_box, 0, SPRITE_ERR_PIXEL_BUDGET)
+            return 0
+          }
+          let px = pw * ph
+          if total_px > MAX_SPRITE_PIXELS - px {
+            r4_free(fpath); r4_free(wh); vec_free(slots)
+            r4_set32(err_box, 0, SPRITE_ERR_PIXEL_BUDGET)
+            return 0
+          }
+          total_px = total_px + px
+        }
+        r4_free(fpath)
+        t = t + 1
+      }
+      st = st + 1
+    }
+
+    // Load idle.png (required; may also be animated APNG)
+    let idle_path = s_path_join_lit(canon_path, "idle.png")
+    if syl_path_is_file(idle_path) == 0 {
+      r4_free(idle_path); r4_free(wh); vec_free(slots)
+      r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+      return 0
+    }
+    let idle_aid = syl_anim_open(idle_path, wh)
+    r4_free(idle_path)
+    if idle_aid <= 0 {
+      r4_free(wh); vec_free(slots)
+      r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+      return 0
+    }
+    src_w = r4_get32(wh, 0)
+    src_h = r4_get32(wh, 1)
+    vec_set(slots, ST_IDLE, idle_aid)
+
+    // Load optional state and state-talking sprites
+    st = 1
+    while st < 12 {
+      let nname = sprite_slot_name(st, 0)
+      let npath = s_path_join(canon_path, nname)
+      r4_free(nname)
+      if syl_path_is_file(npath) != 0 {
+        let aid = syl_anim_open(npath, wh)
+        if aid <= 0 || r4_get32(wh, 0) != src_w || r4_get32(wh, 1) != src_h {
+          if aid > 0 { syl_anim_free(aid) }
+          r4_free(npath); r4_free(wh)
+          let mut j = 0
+          while j < 24 { let h = vec_get(slots, j); if h > 0 { syl_anim_free(h) }; j = j + 1 }
+          vec_free(slots)
+          r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+          return 0
+        }
+        vec_set(slots, st, aid)
+      }
+      r4_free(npath)
+      if st != ST_TALKING {
+        let tname = sprite_slot_name(st, 1)
+        let tpath = s_path_join(canon_path, tname)
+        r4_free(tname)
+        if syl_path_is_file(tpath) != 0 {
+          let aid = syl_anim_open(tpath, wh)
+          if aid <= 0 || r4_get32(wh, 0) != src_w || r4_get32(wh, 1) != src_h {
+            if aid > 0 { syl_anim_free(aid) }
+            r4_free(tpath); r4_free(wh)
+            let mut j = 0
+            while j < 24 { let h = vec_get(slots, j); if h > 0 { syl_anim_free(h) }; j = j + 1 }
+            vec_free(slots)
+            r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+            return 0
+          }
+          vec_set(slots, 12 + st, aid)
+        }
+        r4_free(tpath)
+      }
+      st = st + 1
+    }
+
+    // Optional blink.png overlay frame
+    let bpath = s_path_join_lit(canon_path, "blink.png")
+    if syl_path_is_file(bpath) != 0 {
+      let ba = syl_anim_open(bpath, wh)
+      if ba > 0 && r4_get32(wh, 0) == src_w && r4_get32(wh, 1) == src_h {
+        blink_aid = ba
+      } else if ba > 0 {
+        syl_anim_free(ba)
+      }
+    }
+    r4_free(bpath)
+  } else if syl_path_is_file(canon_path) != 0 && sprite_is_single_supported(canon_path) != 0 {
+    is_static = 1
+    let prc = syl_img_peek_size(canon_path, wh)
+    if prc == -2 {
+      r4_free(wh); vec_free(slots)
+      r4_set32(err_box, 0, SPRITE_ERR_PIXEL_BUDGET)
+      return 0
+    }
+    if prc != 0 {
+      r4_free(wh); vec_free(slots)
+      r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+      return 0
+    }
+    let aid = syl_anim_open(canon_path, wh)
+    if aid <= 0 {
+      r4_free(wh); vec_free(slots)
+      r4_set32(err_box, 0, SPRITE_ERR_OPEN_FAILED)
+      return 0
+    }
+    src_w = r4_get32(wh, 0)
+    src_h = r4_get32(wh, 1)
+    vec_set(slots, ST_IDLE, aid)
+  } else {
+    r4_free(wh); vec_free(slots)
+    r4_set32(err_box, 0, SPRITE_ERR_INVALID_PATH)
+    return 0
+  }
+
+  r4_free(wh)
+  let sp = r4_alloc(64)
+  r4_set32(sp, 0, is_static)
+  r4_set32(sp, 1, ST_IDLE)
+  r4_set32(sp, 2, 0)
+  r4_set32(sp, 3, 0)
+  r4_set32(sp, 4, 1)
+  r4_set32(sp, 5, out_w)
+  r4_set32(sp, 6, out_h)
+  r4_set32(sp, 7, framing)
+  r4_set32(sp, 8, slots)
+  r4_set32(sp, 9, blink_aid)
+  r4_set32(sp, 10, src_w)
+  r4_set32(sp, 11, src_h)
+  r4_set32(sp, 12, r4_alloc(out_w * out_h * 4))
+  r4_set32(sp, 13, 0)
+  r4_set32(sp, 14, 0)
+  r4_set32(sp, 15, 0)
+  return sp
+}
+
+//@needs heap
+fn sprite_active_img(sp: Int) -> Int {
+  let slots = r4_get32(sp, 8)
+  if r4_get32(sp, 0) != 0 { return vec_get(slots, ST_IDLE) }
+  let st = r4_get32(sp, 1)
+  let mopen = r4_get32(sp, 2)
+  let blink = r4_get32(sp, 3)
+  if blink != 0 && r4_get32(sp, 9) > 0 { return r4_get32(sp, 9) }
+  if mopen != 0 {
+    if st != ST_IDLE && st != ST_TALKING {
+      let st_t = vec_get(slots, 12 + st)
+      if st_t > 0 { return st_t }
+    }
+    let tk = vec_get(slots, ST_TALKING)
+    if tk > 0 { return tk }
+  }
+  let cur = vec_get(slots, st)
+  if cur > 0 { return cur }
+  return vec_get(slots, ST_IDLE)
+}
+
+//@needs heap
+fn sprite_set_state(sp: Int, st: Int) -> Int {
+  if r4_get32(sp, 0) != 0 { return 0 }
+  let before = sprite_active_img(sp)
+  r4_set32(sp, 1, st)
+  let after = sprite_active_img(sp)
+  if before != after {
+    r4_set32(sp, 14, 0)
+    r4_set32(sp, 15, 0)
+    r4_set32(sp, 4, 1)
+    return 1
+  }
+  return 0
+}
+
+//@needs heap
+fn sprite_set_lip_sync(sp: Int, open_q16: Int) -> Int {
+  if r4_get32(sp, 0) != 0 { return 0 }
+  let before = sprite_active_img(sp)
+  let cur_open = r4_get32(sp, 2)
+  if cur_open == 0 && open_q16 >= MOUTH_OPEN_Q16 {
+    r4_set32(sp, 2, 1)
+  } else if cur_open != 0 && open_q16 <= MOUTH_CLOSE_Q16 {
+    r4_set32(sp, 2, 0)
+  }
+  let after = sprite_active_img(sp)
+  if before != after {
+    r4_set32(sp, 14, 0)
+    r4_set32(sp, 15, 0)
+    r4_set32(sp, 4, 1)
+    return 1
+  }
+  return 0
+}
+
+//@needs heap
+fn sprite_advance(sp: Int, dt_ms: Int) -> Int {
+  let mut changed = 0
+  if r4_get32(sp, 0) == 0 && r4_get32(sp, 9) > 0 {
+    let t = r4_get32(sp, 13) + dt_ms
+    let cycle = t % 3800
+    r4_set32(sp, 13, cycle)
+    let want_blink = if cycle >= 3640 { 1 } else { 0 }
+    if want_blink != r4_get32(sp, 3) {
+      r4_set32(sp, 3, want_blink)
+      r4_set32(sp, 14, 0)
+      r4_set32(sp, 15, 0)
+      r4_set32(sp, 4, 1)
+      changed = 1
+    }
+  }
+  let aid = sprite_active_img(sp)
+  let nf = syl_anim_frame_count(aid)
+  if nf > 1 {
+    let mut fi = r4_get32(sp, 14) % nf
+    let mut el = r4_get32(sp, 15) + u_max(dt_ms, 0)
+    let mut steps = 0
+    while steps < nf {
+      let delay = u_max(syl_anim_frame_delay_ms(aid, fi), 10)
+      if el >= delay {
+        el = el - delay
+        fi = (fi + 1) % nf
+        changed = 1
+      } else {
+        steps = nf
+      }
+      steps = steps + 1
+    }
+    r4_set32(sp, 14, fi)
+    r4_set32(sp, 15, el)
+    if changed != 0 {
+      r4_set32(sp, 4, 1)
+    }
+  }
+  return changed
+}
+
+//@needs heap
+fn sprite_next_frame_due_ms(sp: Int) -> Int {
+  let aid = sprite_active_img(sp)
+  if syl_anim_frame_count(aid) > 1 {
+    let delay = u_max(syl_anim_frame_delay_ms(aid, r4_get32(sp, 14)), 10)
+    let rem = delay - r4_get32(sp, 15)
+    return u_max(rem, 1)
+  }
+  if r4_get32(sp, 0) == 0 && r4_get32(sp, 9) > 0 { return 33 }
+  return 0
+}
+
+//@needs heap
+fn sprite_prepare_frame(sp: Int) -> Int {
+  let fh = r4_get32(sp, 12)
+  if r4_get32(sp, 4) != 0 {
+    let aid = sprite_active_img(sp)
+    syl_anim_blit_framed(
+      aid, r4_get32(sp, 14),
+      fh, r4_get32(sp, 5), r4_get32(sp, 6),
+      r4_get32(sp, 7)
+    )
+    r4_set32(sp, 4, 0)
+  }
+  return fh
+}

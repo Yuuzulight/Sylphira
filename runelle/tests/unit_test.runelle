@@ -1,0 +1,354 @@
+// Sylphira Runelle 1.1.0: Pure-Runelle Unit & Zero-Leak Stress Test Suite
+program
+
+//@needs heap, io
+fn t_assert(cond: Int, msg_lit: Int) -> Int {
+  if cond == 0 {
+    eprintln_lit("FAIL: ")
+    eprintln_s(msg_lit)
+    r4_free(msg_lit)
+    return 1
+  }
+  r4_free(msg_lit)
+  return 0
+}
+
+//@needs heap
+fn t_put_f32_le(buf: Int, off: Int, bits: Int) -> Int {
+  r4_set8(buf, off, bits & 255)
+  r4_set8(buf, off + 1, shr(bits, 8) & 255)
+  r4_set8(buf, off + 2, shr(bits, 16) & 255)
+  r4_set8(buf, off + 3, shr(bits, 24) & 255)
+  return 0
+}
+
+//@needs heap
+fn t_put_u32_le(buf: Int, off: Int, v: Int) -> Int {
+  return t_put_f32_le(buf, off, v)
+}
+
+//@needs heap
+fn t_put_u32_be(buf: Int, off: Int, v: Int) -> Int {
+  r4_set8(buf, off, shr(v, 24) & 255)
+  r4_set8(buf, off + 1, shr(v, 16) & 255)
+  r4_set8(buf, off + 2, shr(v, 8) & 255)
+  r4_set8(buf, off + 3, v & 255)
+  return 0
+}
+
+//@needs heap
+fn t_build_synthetic_vrm_glb() -> Int {
+  // 1 triangle (3 verts x 12 bytes = 36 bytes) + 3 normals (36 bytes) = 72 bytes BIN
+  let bin = r4_alloc(72)
+  let f_pos04 = syl_f32_parse("0.45")
+  let f_neg04 = syl_f32_parse("-0.45")
+  let f_02 = syl_f32_parse("0.2")
+  let f_16 = syl_f32_parse("1.6")
+  let f_0 = syl_f32_from_i32(0)
+  let f_n1 = syl_f32_from_i32(-1)
+  t_put_f32_le(bin, 0, f_pos04); t_put_f32_le(bin, 4, f_02); t_put_f32_le(bin, 8, f_0)
+  t_put_f32_le(bin, 12, f_neg04); t_put_f32_le(bin, 16, f_02); t_put_f32_le(bin, 20, f_0)
+  t_put_f32_le(bin, 24, f_0); t_put_f32_le(bin, 28, f_16); t_put_f32_le(bin, 32, f_0)
+  t_put_f32_le(bin, 36, f_0); t_put_f32_le(bin, 40, f_0); t_put_f32_le(bin, 44, f_n1)
+  t_put_f32_le(bin, 48, f_0); t_put_f32_le(bin, 52, f_0); t_put_f32_le(bin, 56, f_n1)
+  t_put_f32_le(bin, 60, f_0); t_put_f32_le(bin, 64, f_0); t_put_f32_le(bin, 68, f_n1)
+
+  let jraw = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":72}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.9,0.3,0.2,1.0]}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"material\":0}]}],\"nodes\":[{\"name\":\"hips\"},{\"name\":\"head\"}],\"extensions\":{\"VRM\":{\"specVersion\":\"0.0\",\"humanoid\":{\"humanBones\":[{\"bone\":\"hips\",\"node\":0},{\"bone\":\"head\",\"node\":1}]}}}}"
+  let jlen = r4_len(jraw)
+  let jpad = ((jlen + 3) / 4) * 4
+  let total = 12 + 8 + jpad + 8 + 72
+  let glb = r4_alloc(total)
+  t_put_u32_le(glb, 0, 0x46546C67)
+  t_put_u32_le(glb, 4, 2)
+  t_put_u32_le(glb, 8, total)
+  t_put_u32_le(glb, 12, jpad)
+  t_put_u32_le(glb, 16, 0x4E4F534A)
+  r4_copy(glb, 20, jraw, 0, jlen)
+  let mut p = 20 + jlen
+  while p < 20 + jpad { r4_set8(glb, p, 32); p = p + 1 }
+  t_put_u32_le(glb, p, 72)
+  t_put_u32_le(glb, p + 4, 0x004E4942)
+  r4_copy(glb, p + 8, bin, 0, 72)
+  r4_free(jraw)
+  r4_free(bin)
+  return glb
+}
+
+//@needs heap
+fn t_has_opaque_px(bgra_h: Int) -> Int {
+  let n = r4_len(bgra_h)
+  let mut i = 3
+  while i < n {
+    if r4_get8(bgra_h, i) > 0 { return 1 }
+    i = i + 4
+  }
+  return 0
+}
+
+//@needs heap, io
+fn main() -> Int {
+  let mut fails = 0
+
+  // 1. AvatarState round-trip & Arbiter priority/hold semantics
+  let sn_think = "thinking"
+  fails = fails + t_assert(state_from_name(sn_think) == ST_THINKING, "state_from_name thinking")
+  r4_free(sn_think)
+  let sn_bad = "Idle"
+  fails = fails + t_assert(state_from_name(sn_bad) == -1, "state_from_name rejects uppercase")
+  r4_free(sn_bad)
+  let arb = arbiter_new()
+  arbiter_set_activity(arb, ST_THINKING, 1)
+  fails = fails + t_assert(arbiter_resolve(arb, 0) == 1, "arbiter enters thinking")
+  fails = fails + t_assert(arbiter_shown(arb) == ST_THINKING, "arbiter shows thinking")
+  arbiter_set_activity(arb, ST_WORKING, 1)
+  fails = fails + t_assert(arbiter_resolve(arb, 100) == 1, "arbiter upgrades immediately to working")
+  arbiter_set_activity(arb, ST_WORKING, 0)
+  arbiter_set_activity(arb, ST_THINKING, 0)
+  fails = fails + t_assert(arbiter_resolve(arb, 200) == 0, "arbiter holds working min duration")
+  fails = fails + t_assert(arbiter_resolve(arb, 1200) == 1, "arbiter drops after min duration")
+  fails = fails + t_assert(arbiter_shown(arb) == ST_IDLE, "arbiter returns to idle")
+  arbiter_set_speech(arb, ST_EXCITED)
+  fails = fails + t_assert(arbiter_resolve(arb, 1250) == 1, "arbiter speech outranks activity")
+  fails = fails + t_assert(arbiter_shown(arb) == ST_EXCITED, "arbiter shows excited")
+  arbiter_free(arb)
+
+  // 2. LipSync clamping & PCM RMS/FFT formant viseme analysis
+  let ls = lipsync_new()
+  let f2 = syl_f32_from_i32(2)
+  let fn3 = syl_f32_from_i32(-3)
+  lipsync_set_f32_bits(ls, f2, fn3)
+  fails = fails + t_assert(lipsync_open_q16(ls) == 65536, "lipsync clamps open to 1.0")
+  fails = fails + t_assert(lipsync_form_q16(ls) == -65536, "lipsync clamps form to -1.0")
+  fails = fails + t_assert(lipsync_viseme(ls) == VISEME_OU, "lipsync wide-open rounded -> OU")
+  let pcm = r4_alloc(64 * 4)
+  let mut k = 0
+  while k < 64 {
+    let val = if (k % 8) < 4 { 18000 } else { -18000 }
+    r4_set32(pcm, k, val)
+    k = k + 1
+  }
+  let vis = lipsync_process_pcm(ls, pcm, 64, 16000)
+  fails = fails + t_assert(lipsync_open_q16(ls) > 0, "lipsync PCM RMS > 0")
+  fails = fails + t_assert(vis >= VISEME_AA && vis <= VISEME_OH, "lipsync PCM detects vowel viseme")
+  r4_free(pcm)
+  lipsync_free(ls)
+
+  // 3. Synthetic binary VRM GLB parse + framing (full/waist/bust) + MToon non-blank BGRA render
+  let glb = t_build_synthetic_vrm_glb()
+  let sid = vrm_parse_glb_bytes(glb, 0)
+  r4_free(glb)
+  fails = fails + t_assert(sid > 0, "VRM GLB parse succeeds")
+  let px_full = r4_alloc(64 * 64 * 4)
+  let px_waist = r4_alloc(64 * 64 * 4)
+  let px_bust = r4_alloc(64 * 64 * 4)
+  let pose = r4_alloc(32)
+  syl_vrm_step(sid, pose, 16)
+  fails = fails + t_assert(syl_vrm_render(sid, px_full, 64, 64, FRAME_FULL) == 1, "VRM full render non-empty")
+  fails = fails + t_assert(t_has_opaque_px(px_full) == 1, "VRM full BGRA has opaque pixel")
+  fails = fails + t_assert(syl_vrm_render(sid, px_waist, 64, 64, FRAME_WAIST) == 1, "VRM waist render non-empty")
+  fails = fails + t_assert(syl_vrm_render(sid, px_bust, 64, 64, FRAME_BUST) == 1, "VRM bust render non-empty")
+  r4_free(pose); r4_free(px_full); r4_free(px_waist); r4_free(px_bust)
+  syl_vrm_free(sid)
+
+  // 4. Verlet SpringBone physics stability (120 steps, no NaN/Inf explosion)
+  let sb = sb_joint_new(0, syl_f32_from_i32(1), 0, syl_f32_parse("0.2"))
+  let head = r4_alloc(12)
+  let grav = r4_alloc(12)
+  r4_set32(head, 1, syl_f32_from_i32(1))
+  r4_set32(grav, 1, syl_f32_parse("-9.8"))
+  let dt_s = syl_f32_parse("0.016")
+  let stiff_s = syl_f32_parse("0.8")
+  let drag_s = syl_f32_parse("0.3")
+  let mut si = 0
+  while si < 120 {
+    sb_joint_step(sb, head, grav, dt_s, stiff_s, drag_s)
+    si = si + 1
+  }
+  let cy = syl_f32_to_i32_scaled(r4_get32(sb, 4), 1000)
+  fails = fails + t_assert(cy >= 750 && cy <= 850, "SpringBone settles stably around head.y - bone_len")
+  r4_free(head); r4_free(grav); sb_joint_free(sb)
+
+  // 5. Sprite framing helper test (banded 30x30 -> 12x12 full/waist/bust)
+  let src = r4_alloc(30 * 30 * 4)
+  let mut sy = 0
+  while sy < 30 {
+    let bb = if sy >= 20 { 255 } else { 0 }
+    let gg = if sy >= 10 && sy < 20 { 255 } else { 0 }
+    let rr = if sy < 10 { 255 } else { 0 }
+    let mut sx = 0
+    while sx < 30 {
+      let off = (sy * 30 + sx) * 4
+      r4_set8(src, off, bb); r4_set8(src, off + 1, gg); r4_set8(src, off + 2, rr); r4_set8(src, off + 3, 255)
+      sx = sx + 1
+    }
+    sy = sy + 1
+  }
+  let dst = r4_alloc(12 * 12 * 4)
+  syl_sprite_blit_framed(src, 30, 30, dst, 12, 12, FRAME_FULL)
+  fails = fails + t_assert(r4_get8(dst, (11 * 12) * 4) == 255, "sprite full includes bottom blue")
+  syl_sprite_blit_framed(src, 30, 30, dst, 12, 12, FRAME_WAIST)
+  fails = fails + t_assert(r4_get8(dst, (11 * 12) * 4 + 1) == 255, "sprite waist bottom is green")
+  syl_sprite_blit_framed(src, 30, 30, dst, 12, 12, FRAME_BUST)
+  fails = fails + t_assert(r4_get8(dst, 2) == 255, "sprite bust top is red")
+  r4_free(src); r4_free(dst)
+
+  // 6. Live2D .vtube.json parameter count & procedural 2D layered render
+  let vj = "{\"ParameterSettings\":[{\"Name\":\"FaceAngleX\"},{\"Name\":\"MouthOpen\"}]}"
+  fails = fails + t_assert(l2d_parse_vtube_count(vj) == 2, "vtube.json ParameterSettings count")
+  r4_free(vj)
+  let lid = syl_l2d_scene_new()
+  let lbuf = r4_alloc(48 * 48 * 4)
+  let lpose = r4_alloc(24)
+  r4_set32(lpose, 4, syl_f32_from_i32(1))
+  syl_l2d_render(lid, lbuf, 48, 48, FRAME_BUST, lpose)
+  fails = fails + t_assert(t_has_opaque_px(lbuf) == 1, "Live2D procedural render non-empty")
+  r4_free(lbuf); r4_free(lpose); syl_l2d_free(lid)
+
+  // 6b. Dynamic Cubism Core ABI load, vertex deformation & pixel diff (when env vars configured)
+  let csm_env = syl_env_get("SYLPHIRA_CUBISM_CORE_PATH")
+  let moc_env = syl_env_get("SYLPHIRA_TEST_MOC_PATH")
+  if csm_env > 0 && moc_env > 0 && r4_len(csm_env) > 0 && r4_len(moc_env) > 0 {
+    let clid = syl_l2d_scene_new()
+    let lrc = syl_l2d_cubism_load(clid, moc_env, csm_env)
+    fails = fails + t_assert(lrc == 1, "Cubism Core 19-symbol dynamic load succeeds")
+    let cinfo = r4_alloc(20)
+    fails = fails + t_assert(syl_l2d_cubism_info(clid, cinfo) == 1, "Cubism Core info active")
+    fails = fails + t_assert(r4_get32(cinfo, 0) != 0, "Cubism Core version non-zero")
+    fails = fails + t_assert(r4_get32(cinfo, 3) == 5, "Cubism Core param count == 5")
+    fails = fails + t_assert(r4_get32(cinfo, 4) == 4, "Cubism Core drawable count == 4")
+    r4_free(cinfo)
+
+    let xy0 = r4_alloc(8)
+    let xy1 = r4_alloc(8)
+    let p_ax = "ParamAngleX"
+    let p_mo = "ParamMouthOpenY"
+    let f_zero = syl_f32_from_i32(0)
+    let s_ax25 = "25.0"
+    let f_ax25 = syl_f32_parse(s_ax25)
+    r4_free(s_ax25)
+    let f_one = syl_f32_from_i32(1)
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_zero) == 1, "set ParamAngleX=0")
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_mo, f_zero) == 1, "set ParamMouthOpenY=0")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 3, 3, xy0) == 1, "read FaceBase v3 baseline")
+    let face_x0 = syl_f32_to_i32_scaled(r4_get32(xy0, 0), 1000)
+
+    let cf0 = r4_alloc(64 * 64 * 4)
+    let cf1 = r4_alloc(64 * 64 * 4)
+    syl_l2d_render(clid, cf0, 64, 64, FRAME_FULL, 0)
+    fails = fails + t_assert(t_has_opaque_px(cf0) == 1, "Cubism Core render baseline non-empty")
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_ax25) == 1, "set ParamAngleX=25")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 3, 3, xy1) == 1, "read FaceBase v3 rotated")
+    let face_x1 = syl_f32_to_i32_scaled(r4_get32(xy1, 0), 1000)
+    fails = fails + t_assert(face_x1 - face_x0 > 300, "ParamAngleX measurably shifts FaceBase vertex X")
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_zero) == 1, "reset ParamAngleX=0")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 0, 2, xy0) == 1, "read Mouth lower v2 closed")
+    let mouth_y0 = syl_f32_to_i32_scaled(r4_get32(xy0, 1), 1000)
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_mo, f_one) == 1, "set ParamMouthOpenY=1")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 0, 2, xy1) == 1, "read Mouth lower v2 open")
+    let mouth_y1 = syl_f32_to_i32_scaled(r4_get32(xy1, 1), 1000)
+    fails = fails + t_assert(mouth_y0 - mouth_y1 > 150, "ParamMouthOpenY measurably drops Mouth vertex Y")
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_ax25) == 1, "set ParamAngleX=25 + mouth open")
+    syl_l2d_render(clid, cf1, 64, 64, FRAME_FULL, 0)
+    let mut diff_bytes = 0
+    let mut bi = 0
+    while bi < 64 * 64 * 4 {
+      if r4_get8(cf0, bi) != r4_get8(cf1, bi) { diff_bytes = diff_bytes + 1 }
+      bi = bi + 1
+    }
+    fails = fails + t_assert(diff_bytes > 200, "Cubism Core rendered pixels differ after param updates")
+
+    r4_free(p_ax); r4_free(p_mo)
+    r4_free(xy0); r4_free(xy1)
+    r4_free(cf0); r4_free(cf1)
+    syl_l2d_free(clid)
+  } else {
+    let flid = syl_l2d_scene_new()
+    let frc = syl_l2d_cubism_load(flid, 0, 0)
+    fails = fails + t_assert(frc <= 0, "Cubism Core load falls back cleanly when unset")
+    let fbuf = r4_alloc(32 * 32 * 4)
+    syl_l2d_render(flid, fbuf, 32, 32, FRAME_FULL, 0)
+    fails = fails + t_assert(t_has_opaque_px(fbuf) == 1, "Live2D fallback still renders when Cubism unset")
+    r4_free(fbuf)
+    syl_l2d_free(flid)
+  }
+  if csm_env > 0 { r4_free(csm_env) }
+  if moc_env > 0 { r4_free(moc_env) }
+
+  // 7. Tracking packet parsers (JSON UDP, iFacialMocap UDP, VMC/OSC binary)
+  let tf = trk_frame_new()
+  let tj = "{\"headYaw\":15.5,\"mouthOpen\":0.75,\"eyeLeftOpen\":0.2}"
+  fails = fails + t_assert(trk_parse_json(tj, tf) == 1, "JSON tracking parses")
+  r4_free(tj)
+  fails = fails + t_assert(r4_get32(tf, 0) > 15000 && r4_get32(tf, 0) < 16000, "JSON headYaw decoded")
+  fails = fails + t_assert(r4_get32(tf, 7) > 48000, "JSON mouthOpen decoded")
+  let tif = "jawOpen-50|eyeBlinkLeft-80|unused-10"
+  fails = fails + t_assert(trk_parse_ifacial(tif, tf) == 1, "iFacialMocap parses")
+  r4_free(tif)
+  fails = fails + t_assert(r4_get32(tf, 7) > 32000 && r4_get32(tf, 7) < 34000, "iFacialMocap jawOpen decoded")
+
+  // OSC /VMC/Ext/Blend/Val ,sf "A" 0.5
+  let osc = r4_alloc(32)
+  let oaddr = "/VMC/Ext/Blend/Val"
+  r4_copy(osc, 0, oaddr, 0, 18) // pads with 2 NULs -> 20 bytes
+  r4_free(oaddr)
+  r4_set8(osc, 20, 44); r4_set8(osc, 21, 115); r4_set8(osc, 22, 102); r4_set8(osc, 23, 0) // ",sf\0"
+  r4_set8(osc, 24, 65); r4_set8(osc, 25, 0); r4_set8(osc, 26, 0); r4_set8(osc, 27, 0)     // "A\0\0\0"
+  t_put_u32_be(osc, 28, syl_f32_parse("0.5"))
+  fails = fails + t_assert(trk_parse_osc(osc, tf) == 1, "VMC/OSC parses")
+  fails = fails + t_assert(r4_get32(tf, 7) >= 32700 && r4_get32(tf, 7) <= 32800, "VMC/OSC blend A = 0.5 decoded")
+  r4_free(osc)
+  trk_frame_free(tf)
+
+  // 8. Zero-leak stress loop (1,200 iterations of JSON, LipSync, Arbiter, SpringBone & Tracking)
+  let mut iter = 0
+  while iter < 1200 {
+    let sj = "{\"type\":\"update\",\"state\":\"talking\",\"open\":0.65,\"form\":0.15}"
+    let doc = jr_parse(sj)
+    r4_free(sj)
+    let st_s = jr_obj_get_str(doc, "state")
+    let _ = state_from_name(st_s)
+    jr_free(doc)
+
+    let a2 = arbiter_new()
+    arbiter_set_activity(a2, ST_WORKING, 1)
+    arbiter_resolve(a2, iter)
+    arbiter_free(a2)
+
+    let l2 = lipsync_new()
+    lipsync_set_f32_bits(l2, syl_f32_from_i32(1), 0)
+    lipsync_free(l2)
+
+    let s2 = sb_joint_new(0, syl_f32_from_i32(1), 0, syl_f32_parse("0.1"))
+    sb_joint_free(s2)
+
+    let tf2 = trk_frame_new()
+    let p2 = "jawOpen-40"
+    trk_parse_ifacial(p2, tf2)
+    r4_free(p2)
+    trk_frame_free(tf2)
+    iter = iter + 1
+  }
+  fails = fails + t_assert(syl_live_allocs() == 0, "zero leaked C11 scenes after stress loop")
+
+  // 9. Opt-in CUDA IPC probe returns -1 cleanly on CPU-only host + headless GUI frame hash
+  fails = fails + t_assert(host_cuda_ipc_probe(64) == -1 || gpu_available() != 0, "CUDA IPC probe safe on CPU/GPU host")
+  let gtitle = "SylphiraTest"
+  let gwin = gui_open(16, 16, gtitle, GUI_FLAG_HEADLESS)
+  r4_free(gtitle)
+  gui_clear(gwin, gui_rgb(0, 255, 0))
+  gui_set_pixel(gwin, 4, 4, gui_rgb(255, 0, 128))
+  gui_present(gwin)
+  fails = fails + t_assert(gui_frame_hash(gwin) != 0, "headless GUI frame hash non-zero")
+  gui_close(gwin)
+
+  if fails == 0 {
+    println_lit("PASS: all sylphira runelle unit tests passed (0 failures, 1200-iter stress loop clean).")
+    return 0
+  }
+  return 1
+}
