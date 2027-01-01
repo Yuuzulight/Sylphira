@@ -72,6 +72,10 @@ extern fn syl_vrm_render(sid: Int, out_bgra_h: Int, w: Int, h: Int, framing: Int
 extern fn syl_vrm_save_png(sid: Int, path_h: Int) -> Int
 extern fn syl_l2d_scene_new() -> Int
 extern fn syl_l2d_free(lid: Int) -> Int
+extern fn syl_l2d_cubism_load(lid: Int, moc_path_h: Int, req_core_h: Int) -> Int
+extern fn syl_l2d_cubism_info(lid: Int, out_info_h: Int) -> Int
+extern fn syl_l2d_set_param(lid: Int, id_h: Int, val_bits: Int) -> Int
+extern fn syl_l2d_get_vertex(lid: Int, draw_idx: Int, vert_idx: Int, out_xy_h: Int) -> Int
 extern fn syl_l2d_add_layer_png(lid: Int, path_h: Int) -> Int
 extern fn syl_l2d_render(lid: Int, out_bgra_h: Int, w: Int, h: Int, framing: Int, pose_h: Int) -> Int
 

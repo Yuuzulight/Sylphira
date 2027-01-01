@@ -204,6 +204,81 @@ fn main() -> Int {
   fails = fails + t_assert(t_has_opaque_px(lbuf) == 1, "Live2D procedural render non-empty")
   r4_free(lbuf); r4_free(lpose); syl_l2d_free(lid)
 
+  // 6b. Dynamic Cubism Core ABI load, vertex deformation & pixel diff (when env vars configured)
+  let csm_env = syl_env_get("SYLPHIRA_CUBISM_CORE_PATH")
+  let moc_env = syl_env_get("SYLPHIRA_TEST_MOC_PATH")
+  if csm_env > 0 && moc_env > 0 && r4_len(csm_env) > 0 && r4_len(moc_env) > 0 {
+    let clid = syl_l2d_scene_new()
+    let lrc = syl_l2d_cubism_load(clid, moc_env, csm_env)
+    fails = fails + t_assert(lrc == 1, "Cubism Core 19-symbol dynamic load succeeds")
+    let cinfo = r4_alloc(20)
+    fails = fails + t_assert(syl_l2d_cubism_info(clid, cinfo) == 1, "Cubism Core info active")
+    fails = fails + t_assert(r4_get32(cinfo, 0) != 0, "Cubism Core version non-zero")
+    fails = fails + t_assert(r4_get32(cinfo, 3) == 5, "Cubism Core param count == 5")
+    fails = fails + t_assert(r4_get32(cinfo, 4) == 4, "Cubism Core drawable count == 4")
+    r4_free(cinfo)
+
+    let xy0 = r4_alloc(8)
+    let xy1 = r4_alloc(8)
+    let p_ax = "ParamAngleX"
+    let p_mo = "ParamMouthOpenY"
+    let f_zero = syl_f32_from_i32(0)
+    let s_ax25 = "25.0"
+    let f_ax25 = syl_f32_parse(s_ax25)
+    r4_free(s_ax25)
+    let f_one = syl_f32_from_i32(1)
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_zero) == 1, "set ParamAngleX=0")
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_mo, f_zero) == 1, "set ParamMouthOpenY=0")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 3, 3, xy0) == 1, "read FaceBase v3 baseline")
+    let face_x0 = syl_f32_to_i32_scaled(r4_get32(xy0, 0), 1000)
+
+    let cf0 = r4_alloc(64 * 64 * 4)
+    let cf1 = r4_alloc(64 * 64 * 4)
+    syl_l2d_render(clid, cf0, 64, 64, FRAME_FULL, 0)
+    fails = fails + t_assert(t_has_opaque_px(cf0) == 1, "Cubism Core render baseline non-empty")
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_ax25) == 1, "set ParamAngleX=25")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 3, 3, xy1) == 1, "read FaceBase v3 rotated")
+    let face_x1 = syl_f32_to_i32_scaled(r4_get32(xy1, 0), 1000)
+    fails = fails + t_assert(face_x1 - face_x0 > 300, "ParamAngleX measurably shifts FaceBase vertex X")
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_zero) == 1, "reset ParamAngleX=0")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 0, 2, xy0) == 1, "read Mouth lower v2 closed")
+    let mouth_y0 = syl_f32_to_i32_scaled(r4_get32(xy0, 1), 1000)
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_mo, f_one) == 1, "set ParamMouthOpenY=1")
+    fails = fails + t_assert(syl_l2d_get_vertex(clid, 0, 2, xy1) == 1, "read Mouth lower v2 open")
+    let mouth_y1 = syl_f32_to_i32_scaled(r4_get32(xy1, 1), 1000)
+    fails = fails + t_assert(mouth_y0 - mouth_y1 > 150, "ParamMouthOpenY measurably drops Mouth vertex Y")
+
+    fails = fails + t_assert(syl_l2d_set_param(clid, p_ax, f_ax25) == 1, "set ParamAngleX=25 + mouth open")
+    syl_l2d_render(clid, cf1, 64, 64, FRAME_FULL, 0)
+    let mut diff_bytes = 0
+    let mut bi = 0
+    while bi < 64 * 64 * 4 {
+      if r4_get8(cf0, bi) != r4_get8(cf1, bi) { diff_bytes = diff_bytes + 1 }
+      bi = bi + 1
+    }
+    fails = fails + t_assert(diff_bytes > 200, "Cubism Core rendered pixels differ after param updates")
+
+    r4_free(p_ax); r4_free(p_mo)
+    r4_free(xy0); r4_free(xy1)
+    r4_free(cf0); r4_free(cf1)
+    syl_l2d_free(clid)
+  } else {
+    let flid = syl_l2d_scene_new()
+    let frc = syl_l2d_cubism_load(flid, 0, 0)
+    fails = fails + t_assert(frc <= 0, "Cubism Core load falls back cleanly when unset")
+    let fbuf = r4_alloc(32 * 32 * 4)
+    syl_l2d_render(flid, fbuf, 32, 32, FRAME_FULL, 0)
+    fails = fails + t_assert(t_has_opaque_px(fbuf) == 1, "Live2D fallback still renders when Cubism unset")
+    r4_free(fbuf)
+    syl_l2d_free(flid)
+  }
+  if csm_env > 0 { r4_free(csm_env) }
+  if moc_env > 0 { r4_free(moc_env) }
+
   // 7. Tracking packet parsers (JSON UDP, iFacialMocap UDP, VMC/OSC binary)
   let tf = trk_frame_new()
   let tj = "{\"headYaw\":15.5,\"mouthOpen\":0.75,\"eyeLeftOpen\":0.2}"

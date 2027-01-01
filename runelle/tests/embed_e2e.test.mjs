@@ -866,5 +866,123 @@ uint32_t csmGetLatestMocVersion(void) { return 5U; }
   }
 });
 
+test("full 19-symbol Cubism Core ABI stub: allowlist, deformation & pixel diff", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syl-e2e-csm-full-"));
+  const stubSrc = path.join(ROOT, "tests", "cubism_core_stub.c");
+  const coreSo = path.join(dir, "liblive2dcubismcore.so");
+  const badSo = path.join(dir, "evil_cubism_core.so");
+  const mocPath = path.join(dir, "hero.moc3");
+  const modelJson = path.join(dir, "hero.model3.json");
+  const fallbackJson = path.join(dir, "fallback.model3.json");
+  const unitBin = path.join(ROOT, "target", "sylphira_unit_test");
+
+  try {
+    const cc = spawn(
+      "cc",
+      ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", stubSrc, "-lm", "-o", coreSo],
+      { stdio: "pipe" }
+    );
+    let ccErr = "";
+    cc.stderr.on("data", (d) => { ccErr += d.toString(); });
+    assert.equal(await new Promise((res) => cc.once("exit", res)), 0, `stub compile failed: ${ccErr}`);
+    fs.copyFileSync(coreSo, badSo);
+
+    // Valid 64-byte synthetic MOC3 header (magic "MOC3", version 5)
+    const moc = Buffer.alloc(64);
+    moc.write("MOC3", 0, "ascii");
+    moc[4] = 5;
+    fs.writeFileSync(mocPath, moc);
+    fs.writeFileSync(modelJson, JSON.stringify({ Version: 3, FileReferences: { Moc: "hero.moc3" } }));
+    fs.writeFileSync(fallbackJson, JSON.stringify({ Version: 3, FileReferences: { Moc: "missing.moc3" } }));
+
+    // 1. Strict basename allowlist rejects non-allowlisted filename
+    const pBad = createSidecar({ SYLPHIRA_CUBISM_CORE_PATH: badSo });
+    try {
+      await pBad.exchange({ type: "hello", version: 1 });
+      const rej = await pBad.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: modelJson, cubismCorePath: badSo, width: 64, height: 64,
+      });
+      assert.equal(rej.header.ok, false);
+      assert.equal(rej.header.error, "invalid_cubism_core_configuration");
+      assert.equal(JSON.stringify(rej.header).includes(dir), false);
+      pBad.child.stdin.end();
+      assert.equal((await pBad.waitExit()).code, 0);
+    } finally { pBad.kill(); }
+
+    // 2. Capture fallback frame (no MOC file on disk) to prove stub rasterization is genuinely active
+    const pFb = createSidecar({ SYLPHIRA_CUBISM_CORE_PATH: coreSo });
+    let fallbackPx;
+    try {
+      await pFb.exchange({ type: "hello", version: 1 });
+      const fb = await pFb.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: fallbackJson, cubismCorePath: coreSo, width: 64, height: 64,
+      });
+      assert.equal(fb.header.ok, true);
+      assertPremulBgra(fb.pixels);
+      fallbackPx = fb.pixels;
+      await pFb.exchange({ type: "close" });
+      assert.equal((await pFb.waitExit()).code, 0);
+    } finally { pFb.kill(); }
+
+    // 3. Full 19-symbol Cubism Core load + render-order sorting + parameter-driven pixel diff
+    const p = createSidecar({ SYLPHIRA_CUBISM_CORE_PATH: coreSo });
+    try {
+      await p.exchange({ type: "hello", version: 1 });
+      const f0 = await p.exchange({
+        type: "open", version: 1, format: "live2d", modelPath: modelJson, cubismCorePath: coreSo, width: 64, height: 64,
+      });
+      assert.equal(f0.header.ok, true);
+      assert.equal(f0.pixels.length, 64 * 64 * 4);
+      assertPremulBgra(f0.pixels);
+      assert.notEqual(Buffer.compare(f0.pixels, fallbackPx), 0, "Cubism Core frame must differ from fallback renderer");
+
+      // Painter sort check: Mouth (idx 0, order 30) must render above FaceBase (idx 3, order 10)
+      const mouthIdx = (37 * 64 + 32) * 4;
+      assert.deepEqual([...f0.pixels.subarray(mouthIdx, mouthIdx + 4)], [108, 82, 206, 255]);
+
+      // ParamMouthOpenY = 1.0 alone deforms mouth vertices and changes rendered pixels
+      await sleep(50);
+      const fMouth = await p.exchange({ type: "update", open: 1.0, angleX: 0 });
+      assert.equal(fMouth.header.ok, true);
+      assertPremulBgra(fMouth.pixels);
+      assert.notEqual(Buffer.compare(f0.pixels, fMouth.pixels), 0, "ParamMouthOpenY update must change pixels");
+      // Lower mouth pixel (y=42, x=32) turns mouth rose-red only when jaw drops open
+      const jawIdx = (42 * 64 + 32) * 4;
+      assert.notDeepEqual([...f0.pixels.subarray(jawIdx, jawIdx + 4)], [108, 82, 206, 255]);
+      assert.deepEqual([...fMouth.pixels.subarray(jawIdx, jawIdx + 4)], [108, 82, 206, 255]);
+
+      // ParamAngleX = 25.0 alone shifts/rotates vertices and changes rendered pixels
+      await sleep(50);
+      const fRot = await p.exchange({ type: "update", open: 0.0, angleX: 25 });
+      assert.equal(fRot.header.ok, true);
+      assertPremulBgra(fRot.pixels);
+      let diffRot = 0;
+      for (let i = 0; i < f0.pixels.length; i += 4) {
+        if (f0.pixels[i] !== fRot.pixels[i] || f0.pixels[i + 1] !== fRot.pixels[i + 1] ||
+            f0.pixels[i + 2] !== fRot.pixels[i + 2] || f0.pixels[i + 3] !== fRot.pixels[i + 3]) {
+          diffRot++;
+        }
+      }
+      assert.ok(diffRot > 100, `ParamAngleX=25 should alter >100 pixels, got ${diffRot}`);
+      await p.exchange({ type: "close" });
+      assert.equal((await p.waitExit()).code, 0);
+    } finally { p.kill(); }
+
+    // 4. Direct vertex-coordinate deformation check through sylphira_unit_test
+    assert.ok(fs.existsSync(unitBin), "target/sylphira_unit_test must be built via ./build.sh --test");
+    const uEnv = { ...process.env, SYLPHIRA_CUBISM_CORE_PATH: coreSo, SYLPHIRA_TEST_MOC_PATH: mocPath };
+    const uProc = spawn(unitBin, [], { env: uEnv, stdio: "pipe" });
+    let uOut = "";
+    let uErr = "";
+    uProc.stdout.on("data", (d) => { uOut += d.toString(); });
+    uProc.stderr.on("data", (d) => { uErr += d.toString(); });
+    const uCode = await new Promise((res) => uProc.once("exit", res));
+    assert.equal(uCode, 0, `unit test with Cubism stub failed:\n${uOut}\n${uErr}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 
 

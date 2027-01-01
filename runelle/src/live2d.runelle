@@ -7,11 +7,12 @@ export const L2D_ERR_CORE_INVALID: Int = 2
 export const L2D_ERR_CORE_MISMATCH: Int = 3
 export const L2D_ERR_OPEN_FAILED: Int = 4
 
-// Handle (60 bytes = 15 i32):
+// Handle (72 bytes = 18 i32):
 //   [0]=l2d_scene_id, [1]=state, [2]=open_bits, [3]=form_bits,
 //   [4]=eye_open_bits, [5]=angle_x_bits, [6]=angle_y_bits, [7]=time_ms,
 //   [8]=out_w, [9]=out_h, [10]=framing, [11]=frame_bgra_h,
-//   [12]=core_probe_rc, [13]=core_version, [14]=core_latest_moc_ver
+//   [12]=core_probe_rc, [13]=core_version, [14]=core_latest_moc_ver,
+//   [15]=cubism_active, [16]=cubism_param_count, [17]=cubism_drawable_count
 
 //@needs heap
 fn l2d_free(ld: Int) -> Int {
@@ -43,6 +44,17 @@ fn l2d_validate_core(req_core_h: Int, err_box: Int) -> Int {
     r4_set32(err_box, 0, L2D_ERR_CORE_UNCONFIGURED)
     return 0
   }
+  let raw_bname = s_basename(cfg_raw)
+  let raw_ok = s_eq_ci_lit(raw_bname, "liblive2dcubismcore.so")
+    | s_eq_ci_lit(raw_bname, "liblive2dcubismcore.dylib")
+    | s_eq_ci_lit(raw_bname, "live2dcubismcore.dll")
+    | s_eq_lit(raw_bname, "Live2DCubismCore.dll")
+  r4_free(raw_bname)
+  if raw_ok == 0 {
+    r4_free(cfg_raw)
+    r4_set32(err_box, 0, L2D_ERR_CORE_INVALID)
+    return 0
+  }
   let cfg = syl_path_canonical(cfg_raw)
   r4_free(cfg_raw)
   if cfg <= 0 || syl_path_is_file(cfg) == 0 {
@@ -54,6 +66,7 @@ fn l2d_validate_core(req_core_h: Int, err_box: Int) -> Int {
   let ok_name = s_eq_ci_lit(bname, "liblive2dcubismcore.so")
     | s_eq_ci_lit(bname, "liblive2dcubismcore.dylib")
     | s_eq_ci_lit(bname, "live2dcubismcore.dll")
+    | s_eq_lit(bname, "Live2DCubismCore.dll")
   r4_free(bname)
   if ok_name == 0 {
     r4_free(cfg)
@@ -74,10 +87,11 @@ fn l2d_validate_core(req_core_h: Int, err_box: Int) -> Int {
   return 1
 }
 
-// Parses .model3.json manifest and optional sibling textures/vtube metadata.
+// Parses .model3.json manifest, attempts Cubism Core MOC loading when configured,
+// and loads optional sibling PNG textures for layered 2D fallback.
 // Returns l2d scene id (>0) or 0 on invalid/empty manifest.
 //@needs heap
-fn l2d_load_manifest(canon_model_path: Int, extreme_limits: Int) -> Int {
+fn l2d_load_manifest_with_core(canon_model_path: Int, req_core_h: Int, extreme_limits: Int) -> Int {
   let max_json = if extreme_limits != 0 { 8388608 } else { 2097152 }
   let raw = syl_file_read_max(canon_model_path, max_json)
   if raw <= 0 { return 0 }
@@ -104,6 +118,15 @@ fn l2d_load_manifest(canon_model_path: Int, extreme_limits: Int) -> Int {
     return 0
   }
   let dir = s_dirname(canon_model_path)
+  let moc_path = s_path_join(dir, moc_rel)
+  let moc_canon = syl_path_canonical(moc_path)
+  r4_free(moc_path)
+  if moc_canon > 0 {
+    if syl_path_is_file(moc_canon) != 0 {
+      let _ = syl_l2d_cubism_load(lid, moc_canon, req_core_h)
+    }
+    r4_free(moc_canon)
+  }
   let texs = jr_obj_get_lit(refs, "Textures")
   if texs > 0 && jr_kind(texs) == JR_ARR {
     let max_tex = if extreme_limits != 0 { 64 } else { 16 }
@@ -127,21 +150,32 @@ fn l2d_load_manifest(canon_model_path: Int, extreme_limits: Int) -> Int {
 }
 
 //@needs heap
+fn l2d_load_manifest(canon_model_path: Int, extreme_limits: Int) -> Int {
+  return l2d_load_manifest_with_core(canon_model_path, 0, extreme_limits)
+}
+
+//@needs heap
 fn l2d_open(canon_model_path: Int, req_core_h: Int, out_w: Int, out_h: Int, framing: Int, extreme_limits: Int, err_box: Int) -> Int {
   if l2d_validate_core(req_core_h, err_box) == 0 {
     return 0
   }
-  let info = r4_alloc(8)
+  let info = r4_alloc(12)
   let probe_rc = syl_cubism_probe(req_core_h, info)
   let core_ver = r4_get32(info, 0)
   let core_moc_ver = r4_get32(info, 1)
   r4_free(info)
-  let lid = l2d_load_manifest(canon_model_path, extreme_limits)
+  let lid = l2d_load_manifest_with_core(canon_model_path, req_core_h, extreme_limits)
   if lid <= 0 {
     r4_set32(err_box, 0, L2D_ERR_OPEN_FAILED)
     return 0
   }
-  let ld = r4_alloc(60)
+  let cinfo = r4_alloc(20)
+  let csm_active = syl_l2d_cubism_info(lid, cinfo)
+  let pcnt = r4_get32(cinfo, 3)
+  let dcnt = r4_get32(cinfo, 4)
+  r4_free(cinfo)
+
+  let ld = r4_alloc(72)
   r4_set32(ld, 0, lid)
   r4_set32(ld, 1, ST_IDLE)
   r4_set32(ld, 2, 0)
@@ -157,7 +191,58 @@ fn l2d_open(canon_model_path: Int, req_core_h: Int, out_w: Int, out_h: Int, fram
   r4_set32(ld, 12, probe_rc)
   r4_set32(ld, 13, core_ver)
   r4_set32(ld, 14, core_moc_ver)
+  r4_set32(ld, 15, if csm_active == 1 { 1 } else { 0 })
+  r4_set32(ld, 16, pcnt)
+  r4_set32(ld, 17, dcnt)
   return ld
+}
+
+//@needs heap
+fn l2d_cubism_active(ld: Int) -> Int {
+  if ld <= 0 { return 0 }
+  return r4_get32(ld, 15)
+}
+
+//@needs heap
+fn l2d_set_param(ld: Int, id_h: Int, val_bits: Int) -> Int {
+  if ld <= 0 { return -1 }
+  return syl_l2d_set_param(r4_get32(ld, 0), id_h, val_bits)
+}
+
+//@needs heap
+fn l2d_set_angle_x(ld: Int, angle_bits: Int) -> Int {
+  if ld <= 0 { return -1 }
+  r4_set32(ld, 5, angle_bits)
+  let id_s = "ParamAngleX"
+  let rc = syl_l2d_set_param(r4_get32(ld, 0), id_s, angle_bits)
+  r4_free(id_s)
+  return rc
+}
+
+//@needs heap
+fn l2d_set_angle_y(ld: Int, angle_bits: Int) -> Int {
+  if ld <= 0 { return -1 }
+  r4_set32(ld, 6, angle_bits)
+  let id_s = "ParamAngleY"
+  let rc = syl_l2d_set_param(r4_get32(ld, 0), id_s, angle_bits)
+  r4_free(id_s)
+  return rc
+}
+
+//@needs heap
+fn l2d_set_mouth_open(ld: Int, open_bits: Int) -> Int {
+  if ld <= 0 { return -1 }
+  r4_set32(ld, 2, open_bits)
+  let id_s = "ParamMouthOpenY"
+  let rc = syl_l2d_set_param(r4_get32(ld, 0), id_s, open_bits)
+  r4_free(id_s)
+  return rc
+}
+
+//@needs heap
+fn l2d_get_vertex(ld: Int, draw_idx: Int, vert_idx: Int, out_xy_h: Int) -> Int {
+  if ld <= 0 { return -1 }
+  return syl_l2d_get_vertex(r4_get32(ld, 0), draw_idx, vert_idx, out_xy_h)
 }
 
 //@needs heap
@@ -180,6 +265,20 @@ fn l2d_advance(ld: Int, dt_ms: Int) -> Int {
   let cyc = t % 4000
   let eye_b = if cyc >= 3840 || r4_get32(ld, 1) == ST_DREAMING { 0 } else { syl_f32_from_i32(1) }
   r4_set32(ld, 4, eye_b)
+  if r4_get32(ld, 15) != 0 {
+    let lid = r4_get32(ld, 0)
+    let px = "ParamAngleX"
+    let py = "ParamAngleY"
+    let pm = "ParamMouthOpenY"
+    let pel = "ParamEyeLOpen"
+    let per = "ParamEyeROpen"
+    let _ = syl_l2d_set_param(lid, px, r4_get32(ld, 5))
+    let _ = syl_l2d_set_param(lid, py, r4_get32(ld, 6))
+    let _ = syl_l2d_set_param(lid, pm, r4_get32(ld, 2))
+    let _ = syl_l2d_set_param(lid, pel, eye_b)
+    let _ = syl_l2d_set_param(lid, per, eye_b)
+    r4_free(px); r4_free(py); r4_free(pm); r4_free(pel); r4_free(per)
+  }
   return 1
 }
 

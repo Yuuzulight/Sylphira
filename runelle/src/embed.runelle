@@ -388,6 +388,34 @@ fn emb_handle_update(sess: Int, req: Int) -> Int {
   if lipsync_set_f32_bits(ls, open_b, form_b) != 0 {
     pending = 1
   }
+  let bk = r4_get32(sess, 0)
+  let obj = r4_get32(sess, 1)
+  if bk == BACKEND_LIVE2D {
+    let ax_n = jr_obj_get_lit(req, "angleX")
+    if ax_n > 0 && jr_kind(ax_n) != JR_NULL {
+      if jr_kind(ax_n) != JR_NUM {
+        emb_send_err("invalid_request")
+        return 0
+      }
+      let ax_b = jr_num_f32_bits(ax_n, r4_get32(obj, 5))
+      if ax_b != r4_get32(obj, 5) {
+        r4_set32(obj, 5, ax_b)
+        pending = 1
+      }
+    }
+    let ay_n = jr_obj_get_lit(req, "angleY")
+    if ay_n > 0 && jr_kind(ay_n) != JR_NULL {
+      if jr_kind(ay_n) != JR_NUM {
+        emb_send_err("invalid_request")
+        return 0
+      }
+      let ay_b = jr_num_f32_bits(ay_n, r4_get32(obj, 6))
+      if ay_b != r4_get32(obj, 6) {
+        r4_set32(obj, 6, ay_b)
+        pending = 1
+      }
+    }
+  }
   r4_set32(sess, 5, pending)
 
   let now = syl_clock_ms()
@@ -399,8 +427,6 @@ fn emb_handle_update(sess: Int, req: Int) -> Int {
   r4_set32(sess, 2, now)
   r4_set32(sess, 5, 0)
   let dt = u_min(elapsed, EMBED_MAX_ELAPSED_MS)
-  let bk = r4_get32(sess, 0)
-  let obj = r4_get32(sess, 1)
   let st = r4_get32(sess, 3)
   let mut changed = 0
   if bk == BACKEND_SPRITE {

@@ -197,7 +197,14 @@ fn syl_cmd_host(args: Int) -> Int {
         eprintln_lit("sylphira host: failed to load Live2D model manifest.")
         return 1
       }
-      let ld = r4_alloc(60)
+      let cinfo = r4_alloc(20)
+      let csm_active = syl_l2d_cubism_info(lid, cinfo)
+      let cver = r4_get32(cinfo, 0)
+      let cmoc = r4_get32(cinfo, 1)
+      let pcnt = r4_get32(cinfo, 3)
+      let dcnt = r4_get32(cinfo, 4)
+      r4_free(cinfo)
+      let ld = r4_alloc(72)
       r4_set32(ld, 0, lid)
       r4_set32(ld, 1, ST_IDLE)
       r4_set32(ld, 4, syl_f32_from_i32(1))
@@ -205,6 +212,12 @@ fn syl_cmd_host(args: Int) -> Int {
       r4_set32(ld, 9, h)
       r4_set32(ld, 10, FRAME_FULL)
       r4_set32(ld, 11, r4_alloc(w * h * 4))
+      r4_set32(ld, 12, if csm_active == 1 { 2 } else { 0 })
+      r4_set32(ld, 13, cver)
+      r4_set32(ld, 14, cmoc)
+      r4_set32(ld, 15, if csm_active == 1 { 1 } else { 0 })
+      r4_set32(ld, 16, pcnt)
+      r4_set32(ld, 17, dcnt)
       obj = ld
       bk = BACKEND_LIVE2D
     } else if s_ends_ci_lit(canon, ".vrm") != 0 {

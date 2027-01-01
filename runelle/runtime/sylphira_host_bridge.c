@@ -227,24 +227,115 @@ static uint8_t *sh_read_file_all_cstr(const char *p, size_t max_bytes, size_t *o
 }
 
 #ifndef SYLPHIRA_FFI_STANDALONE
+#define SH_CSM_ALIGN_MOC 64U
+#define SH_CSM_ALIGN_MODEL 16U
+#define SH_CSM_MAX_MOC_BYTES (64U * 1024U * 1024U)
+#define SH_CSM_MAX_MODEL_BYTES (512U * 1024U * 1024U)
+#define SH_CSM_MAX_PARAMS 4096
+#define SH_CSM_MAX_DRAWABLES 16384
+#define SH_CSM_MAX_VERTS_PER_DRAW 65536
+#define SH_CSM_MAX_INDICES_PER_DRAW 196608
+
+typedef struct {
+    float X;
+    float Y;
+} ShCsmVector2;
+
+typedef uint32_t (*ShCsmGetVersionFn)(void);
+typedef uint32_t (*ShCsmGetLatestMocVersionFn)(void);
+typedef uint32_t (*ShCsmGetMocVersionFn)(const void *address, uint32_t size);
+typedef int (*ShCsmHasMocConsistencyFn)(void *address, uint32_t size);
+typedef void *(*ShCsmReviveMocInPlaceFn)(void *address, uint32_t size);
+typedef uint32_t (*ShCsmGetSizeofModelFn)(const void *moc);
+typedef void *(*ShCsmInitializeModelInPlaceFn)(const void *moc, void *address, uint32_t size);
+typedef void (*ShCsmUpdateModelFn)(void *model);
+typedef int (*ShCsmGetCountFn)(const void *model);
+typedef const char **(*ShCsmGetIdsFn)(const void *model);
+typedef float *(*ShCsmGetParameterValuesFn)(void *model);
+typedef const int *(*ShCsmGetIntArrayFn)(const void *model);
+typedef const ShCsmVector2 **(*ShCsmGetVertexPositionsFn)(const void *model);
+typedef const unsigned short **(*ShCsmGetIndicesFn)(const void *model);
+typedef const float *(*ShCsmGetFloatArrayFn)(const void *model);
+
+#if defined(_WIN32)
+typedef HMODULE ShCsmLibHandle;
+#else
+typedef void *ShCsmLibHandle;
+#endif
+
+typedef struct {
+    ShCsmLibHandle lib;
+    int loaded;
+    int model_ready;
+    uint32_t version;
+    uint32_t latest_moc_version;
+    uint32_t moc_version;
+
+    ShCsmGetVersionFn get_version;
+    ShCsmGetLatestMocVersionFn get_latest_moc_version;
+    ShCsmGetMocVersionFn get_moc_version;
+    ShCsmHasMocConsistencyFn has_moc_consistency;
+    ShCsmReviveMocInPlaceFn revive_moc_in_place;
+    ShCsmGetSizeofModelFn get_sizeof_model;
+    ShCsmInitializeModelInPlaceFn initialize_model_in_place;
+    ShCsmUpdateModelFn update_model;
+    ShCsmGetCountFn get_parameter_count;
+    ShCsmGetIdsFn get_parameter_ids;
+    ShCsmGetParameterValuesFn get_parameter_values;
+    ShCsmGetCountFn get_drawable_count;
+    ShCsmGetIdsFn get_drawable_ids;
+    ShCsmGetIntArrayFn get_drawable_vertex_counts;
+    ShCsmGetVertexPositionsFn get_drawable_vertex_positions;
+    ShCsmGetIntArrayFn get_drawable_index_counts;
+    ShCsmGetIndicesFn get_drawable_indices;
+    ShCsmGetIntArrayFn get_drawable_render_orders;
+    ShCsmGetFloatArrayFn get_drawable_opacities;
+
+    void *moc_buf;
+    uint32_t moc_size;
+    void *moc;
+    void *model_buf;
+    uint32_t model_size;
+    void *model;
+} ShCubismCore;
+
+static void *sh_csm_aligned_alloc(size_t align, size_t size) {
+    if (align < sizeof(void *) || (align & (align - 1U)) != 0U) return NULL;
+    if (size == 0U) size = 1U;
+    if (size > SIZE_MAX - align - sizeof(void *)) return NULL;
+    void *raw = calloc(1U, size + align + sizeof(void *));
+    if (!raw) return NULL;
+    uintptr_t base = (uintptr_t)raw + sizeof(void *);
+    uintptr_t aligned = (base + (align - 1U)) & ~(uintptr_t)(align - 1U);
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
+}
+
+static void sh_csm_aligned_free(void *ptr) {
+    if (!ptr) return;
+    free(((void **)ptr)[-1]);
+}
+
+/* Strict basename allowlist:
+ *   liblive2dcubismcore.so, liblive2dcubismcore.dylib,
+ *   live2dcubismcore.dll, Live2DCubismCore.dll
+ * Case-insensitive matching preserves libLive2DCubismCore.so and Live2DCubismCore.dll. */
 static int sh_cubism_core_name_ok(const char *path) {
     const char *base = sh_basename_cstr(path);
     return sh_streq_ci(base, "liblive2dcubismcore.so") ||
            sh_streq_ci(base, "liblive2dcubismcore.dylib") ||
-           sh_streq_ci(base, "live2dcubismcore.dll");
+           sh_streq_ci(base, "live2dcubismcore.dll") ||
+           strcmp(base, "Live2DCubismCore.dll") == 0;
 }
 
-/* Strictly gated on validated SYLPHIRA_CUBISM_CORE_PATH; never auto-loads untrusted binaries.
- * Returns: 1 if probed OK (csmGetVersion found), 0 if absent/unloadable/missing symbol, -1 if rejected. */
-static int sh_cubism_probe_cstr(const char *req_core_path, uint32_t *out_ver, uint32_t *out_moc_ver) {
-    if (out_ver) *out_ver = 0U;
-    if (out_moc_ver) *out_moc_ver = 0U;
+static char *sh_cubism_validate_cfg(const char *req_core_path) {
     const char *cfg_raw = getenv("SYLPHIRA_CUBISM_CORE_PATH");
-    if (!cfg_raw || !cfg_raw[0]) return -1;
+    if (!cfg_raw || !cfg_raw[0]) return NULL;
+    if (!sh_cubism_core_name_ok(cfg_raw)) return NULL;
     char *cfg = sh_path_canonical_cstr(cfg_raw);
     if (!cfg || !sh_path_is_file_cstr(cfg) || !sh_cubism_core_name_ok(cfg)) {
         free(cfg);
-        return -1;
+        return NULL;
     }
     if (req_core_path && req_core_path[0]) {
         char *req_canon = sh_path_canonical_cstr(req_core_path);
@@ -252,48 +343,249 @@ static int sh_cubism_probe_cstr(const char *req_core_path, uint32_t *out_ver, ui
         free(req_canon);
         if (!matched) {
             free(cfg);
-            return -1;
+            return NULL;
         }
     }
-    typedef uint32_t (*ShCsmU32Fn)(void);
-    int rc = 0;
+    return cfg;
+}
+
+static ShCsmLibHandle sh_csm_dlopen(const char *path) {
 #if defined(_WIN32)
-    HMODULE mod = LoadLibraryA(cfg);
-    free(cfg);
-    if (!mod) return 0;
-    FARPROC sv = GetProcAddress(mod, "csmGetVersion");
-    FARPROC sm = GetProcAddress(mod, "csmGetLatestMocVersion");
-    if (sv) {
-        ShCsmU32Fn fn_ver = NULL;
-        memcpy(&fn_ver, &sv, sizeof(fn_ver));
-        if (out_ver) *out_ver = fn_ver();
-        rc = 1;
-    }
-    if (sm) {
-        ShCsmU32Fn fn_moc = NULL;
-        memcpy(&fn_moc, &sm, sizeof(fn_moc));
-        if (out_moc_ver) *out_moc_ver = fn_moc();
-    }
-    FreeLibrary(mod);
+    return LoadLibraryA(path);
 #else
-    void *mod = dlopen(cfg, RTLD_LAZY | RTLD_LOCAL);
+    return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
+
+static void sh_csm_dlclose(ShCsmLibHandle lib) {
+    if (!lib) return;
+#if defined(_WIN32)
+    FreeLibrary(lib);
+#else
+    (void)dlclose(lib);
+#endif
+}
+
+static int sh_csm_sym(ShCsmLibHandle lib, const char *name, void *out_fn_ptr, size_t fn_size) {
+    if (!lib || !name || !out_fn_ptr) return 0;
+#if defined(_WIN32)
+    FARPROC p = GetProcAddress(lib, name);
+    if (!p || sizeof(p) != fn_size) return 0;
+    memcpy(out_fn_ptr, &p, fn_size);
+    return 1;
+#else
+    void *p = dlsym(lib, name);
+    if (!p || sizeof(p) != fn_size) return 0;
+    memcpy(out_fn_ptr, &p, fn_size);
+    return 1;
+#endif
+}
+
+static void sh_cubism_unload_model(ShCubismCore *c) {
+    if (!c) return;
+    sh_csm_aligned_free(c->model_buf);
+    c->model_buf = NULL;
+    c->model_size = 0U;
+    c->model = NULL;
+    sh_csm_aligned_free(c->moc_buf);
+    c->moc_buf = NULL;
+    c->moc_size = 0U;
+    c->moc = NULL;
+    c->moc_version = 0U;
+    c->model_ready = 0;
+}
+
+static void sh_cubism_unload(ShCubismCore *c) {
+    if (!c) return;
+    sh_cubism_unload_model(c);
+    sh_csm_dlclose(c->lib);
+    memset(c, 0, sizeof(*c));
+}
+
+static int sh_cubism_resolve_all(ShCsmLibHandle lib, ShCubismCore *c) {
+    if (!lib || !c) return 0;
+    memset(c, 0, sizeof(*c));
+    c->lib = lib;
+    int ok = 1;
+    ok = ok && sh_csm_sym(lib, "csmGetVersion", &c->get_version, sizeof(c->get_version));
+    ok = ok && sh_csm_sym(lib, "csmGetLatestMocVersion", &c->get_latest_moc_version, sizeof(c->get_latest_moc_version));
+    ok = ok && sh_csm_sym(lib, "csmGetMocVersion", &c->get_moc_version, sizeof(c->get_moc_version));
+    ok = ok && sh_csm_sym(lib, "csmHasMocConsistency", &c->has_moc_consistency, sizeof(c->has_moc_consistency));
+    ok = ok && sh_csm_sym(lib, "csmReviveMocInPlace", &c->revive_moc_in_place, sizeof(c->revive_moc_in_place));
+    ok = ok && sh_csm_sym(lib, "csmGetSizeofModel", &c->get_sizeof_model, sizeof(c->get_sizeof_model));
+    ok = ok && sh_csm_sym(lib, "csmInitializeModelInPlace", &c->initialize_model_in_place, sizeof(c->initialize_model_in_place));
+    ok = ok && sh_csm_sym(lib, "csmUpdateModel", &c->update_model, sizeof(c->update_model));
+    ok = ok && sh_csm_sym(lib, "csmGetParameterCount", &c->get_parameter_count, sizeof(c->get_parameter_count));
+    ok = ok && sh_csm_sym(lib, "csmGetParameterIds", &c->get_parameter_ids, sizeof(c->get_parameter_ids));
+    ok = ok && sh_csm_sym(lib, "csmGetParameterValues", &c->get_parameter_values, sizeof(c->get_parameter_values));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableCount", &c->get_drawable_count, sizeof(c->get_drawable_count));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableIds", &c->get_drawable_ids, sizeof(c->get_drawable_ids));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableVertexCounts", &c->get_drawable_vertex_counts, sizeof(c->get_drawable_vertex_counts));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableVertexPositions", &c->get_drawable_vertex_positions, sizeof(c->get_drawable_vertex_positions));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableIndexCounts", &c->get_drawable_index_counts, sizeof(c->get_drawable_index_counts));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableIndices", &c->get_drawable_indices, sizeof(c->get_drawable_indices));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableRenderOrders", &c->get_drawable_render_orders, sizeof(c->get_drawable_render_orders));
+    ok = ok && sh_csm_sym(lib, "csmGetDrawableOpacities", &c->get_drawable_opacities, sizeof(c->get_drawable_opacities));
+    if (!ok) {
+        c->lib = NULL;
+        memset(c, 0, sizeof(*c));
+        return 0;
+    }
+    c->version = c->get_version();
+    c->latest_moc_version = c->get_latest_moc_version();
+    if (c->version == 0U || c->latest_moc_version == 0U) {
+        c->lib = NULL;
+        memset(c, 0, sizeof(*c));
+        return 0;
+    }
+    c->loaded = 1;
+    return 1;
+}
+
+static int sh_cubism_init_model(ShCubismCore *c, const char *moc_path) {
+    if (!c || !c->loaded || !moc_path || !moc_path[0]) return 0;
+    sh_cubism_unload_model(c);
+    if (!sh_path_is_file_cstr(moc_path)) return 0;
+    size_t moc_len = 0U;
+    uint8_t *raw = sh_read_file_all_cstr(moc_path, SH_CSM_MAX_MOC_BYTES, &moc_len);
+    if (!raw || moc_len < 64U || moc_len > (size_t)UINT32_MAX || memcmp(raw, "MOC3", 4U) != 0) {
+        free(raw);
+        return 0;
+    }
+    void *moc_buf = sh_csm_aligned_alloc(SH_CSM_ALIGN_MOC, moc_len);
+    if (!moc_buf) {
+        free(raw);
+        return 0;
+    }
+    memcpy(moc_buf, raw, moc_len);
+    free(raw);
+    uint32_t moc_sz = (uint32_t)moc_len;
+    c->moc_buf = moc_buf;
+    c->moc_size = moc_sz;
+
+    uint32_t mv = c->get_moc_version(moc_buf, moc_sz);
+    if (mv == 0U || mv > c->latest_moc_version) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    if (c->has_moc_consistency(moc_buf, moc_sz) != 1) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    void *moc = c->revive_moc_in_place(moc_buf, moc_sz);
+    if (!moc) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    c->moc = moc;
+    c->moc_version = mv;
+
+    uint32_t msz = c->get_sizeof_model(moc);
+    if (msz == 0U || msz > SH_CSM_MAX_MODEL_BYTES) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    void *model_buf = sh_csm_aligned_alloc(SH_CSM_ALIGN_MODEL, (size_t)msz);
+    if (!model_buf) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    c->model_buf = model_buf;
+    c->model_size = msz;
+    void *model = c->initialize_model_in_place(moc, model_buf, msz);
+    if (!model) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    c->model = model;
+    c->update_model(model);
+
+    int pcnt = c->get_parameter_count(model);
+    int dcnt = c->get_drawable_count(model);
+    if (pcnt < 0 || pcnt > SH_CSM_MAX_PARAMS || dcnt < 0 || dcnt > SH_CSM_MAX_DRAWABLES) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    if (pcnt > 0 && (!c->get_parameter_ids(model) || !c->get_parameter_values(model))) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    if (dcnt > 0 && (!c->get_drawable_ids(model) || !c->get_drawable_vertex_counts(model) ||
+                     !c->get_drawable_vertex_positions(model) || !c->get_drawable_index_counts(model) ||
+                     !c->get_drawable_indices(model) || !c->get_drawable_render_orders(model) ||
+                     !c->get_drawable_opacities(model))) {
+        sh_cubism_unload_model(c);
+        return 0;
+    }
+    c->model_ready = 1;
+    return 1;
+}
+
+static int sh_cubism_set_param(ShCubismCore *c, const char *id, float value) {
+    if (!c || !c->model_ready || !c->model || !id || !id[0]) return 0;
+    if (!isfinite(value)) return 0;
+    int pcnt = c->get_parameter_count(c->model);
+    if (pcnt <= 0 || pcnt > SH_CSM_MAX_PARAMS) return 0;
+    const char **ids = c->get_parameter_ids(c->model);
+    float *vals = c->get_parameter_values(c->model);
+    if (!ids || !vals) return 0;
+    for (int i = 0; i < pcnt; i++) {
+        if (ids[i] && strcmp(ids[i], id) == 0) {
+            vals[i] = value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sh_cubism_apply_pose(
+    ShCubismCore *c, float ax, float ay, float az, float mopen, float eopen, float breath
+) {
+    if (!c || !c->model_ready || !c->model) return;
+    (void)sh_cubism_set_param(c, "ParamAngleX", ax);
+    (void)sh_cubism_set_param(c, "ParamAngleY", ay);
+    (void)sh_cubism_set_param(c, "ParamAngleZ", az);
+    (void)sh_cubism_set_param(c, "ParamMouthOpenY", mopen);
+    (void)sh_cubism_set_param(c, "ParamEyeLOpen", eopen);
+    (void)sh_cubism_set_param(c, "ParamEyeROpen", eopen);
+    (void)sh_cubism_set_param(c, "ParamBreath", breath);
+    c->update_model(c->model);
+}
+
+/* Strictly gated on validated SYLPHIRA_CUBISM_CORE_PATH; never auto-loads untrusted binaries.
+ * Returns: 2 if full 19-symbol ABI resolved, 1 if csmGetVersion found, 0 if unloadable/missing, -1 if rejected. */
+static int sh_cubism_probe_cstr(
+    const char *req_core_path, uint32_t *out_ver, uint32_t *out_moc_ver, int *out_full_abi
+) {
+    if (out_ver) *out_ver = 0U;
+    if (out_moc_ver) *out_moc_ver = 0U;
+    if (out_full_abi) *out_full_abi = 0;
+    char *cfg = sh_cubism_validate_cfg(req_core_path);
+    if (!cfg) return -1;
+    ShCsmLibHandle mod = sh_csm_dlopen(cfg);
     free(cfg);
     if (!mod) return 0;
-    void *sv = dlsym(mod, "csmGetVersion");
-    void *sm = dlsym(mod, "csmGetLatestMocVersion");
-    if (sv) {
-        ShCsmU32Fn fn_ver = NULL;
-        memcpy(&fn_ver, &sv, sizeof(fn_ver));
+
+    ShCubismCore full;
+    if (sh_cubism_resolve_all(mod, &full)) {
+        if (out_ver) *out_ver = full.version;
+        if (out_moc_ver) *out_moc_ver = full.latest_moc_version;
+        if (out_full_abi) *out_full_abi = 1;
+        sh_csm_dlclose(mod);
+        return 2;
+    }
+
+    int rc = 0;
+    ShCsmGetVersionFn fn_ver = NULL;
+    ShCsmGetLatestMocVersionFn fn_moc = NULL;
+    if (sh_csm_sym(mod, "csmGetVersion", &fn_ver, sizeof(fn_ver))) {
         if (out_ver) *out_ver = fn_ver();
         rc = 1;
     }
-    if (sm) {
-        ShCsmU32Fn fn_moc = NULL;
-        memcpy(&fn_moc, &sm, sizeof(fn_moc));
+    if (sh_csm_sym(mod, "csmGetLatestMocVersion", &fn_moc, sizeof(fn_moc))) {
         if (out_moc_ver) *out_moc_ver = fn_moc();
     }
-    (void)dlclose(mod);
-#endif
+    sh_csm_dlclose(mod);
     return rc;
 }
 
@@ -3216,11 +3508,15 @@ int32_t syl_anim_blit_framed(
 int32_t syl_cubism_probe(int32_t core_path_h, int32_t out_info_h) {
     char *req = sh_dup_cstr(core_path_h, NULL);
     uint32_t ver = 0U, moc_ver = 0U;
-    int rc = sh_cubism_probe_cstr(req, &ver, &moc_ver);
+    int full_abi = 0;
+    int rc = sh_cubism_probe_cstr(req, &ver, &moc_ver, &full_abi);
     free(req);
     if (out_info_h > 0 && r4_len(out_info_h) >= 8) {
         (void)r4_set32(out_info_h, 0, (int32_t)ver);
         (void)r4_set32(out_info_h, 1, (int32_t)moc_ver);
+        if (r4_len(out_info_h) >= 12) {
+            (void)r4_set32(out_info_h, 2, (int32_t)full_abi);
+        }
     }
     return (int32_t)rc;
 }
@@ -4514,9 +4810,65 @@ typedef struct {
     ShL2dLayer *layers;
     int nlayers;
     int use_procedural;
+    ShCubismCore core;
 } ShL2dScene;
 
+typedef struct {
+    int idx;
+    int order;
+} ShCsmDrawOrder;
+
 static ShL2dScene g_l2d_scenes[SYL_MAX_L2D_SCENES];
+
+static int sh_csm_order_cmp(const void *pa, const void *pb) {
+    const ShCsmDrawOrder *a = (const ShCsmDrawOrder *)pa;
+    const ShCsmDrawOrder *b = (const ShCsmDrawOrder *)pb;
+    if (a->order < b->order) return -1;
+    if (a->order > b->order) return 1;
+    if (a->idx < b->idx) return -1;
+    if (a->idx > b->idx) return 1;
+    return 0;
+}
+
+static int sh_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    for (const char *h = hay; *h; h++) {
+        const char *a = h;
+        const char *b = needle;
+        while (*a && *b && sh_ascii_lower((unsigned char)*a) == sh_ascii_lower((unsigned char)*b)) {
+            a++;
+            b++;
+        }
+        if (*b == '\0') return 1;
+    }
+    return 0;
+}
+
+static void sh_l2d_drawable_color(const char *id, int idx, uint8_t *r, uint8_t *g, uint8_t *b) {
+    if (id) {
+        if (sh_contains_ci(id, "mouth") || sh_contains_ci(id, "lip")) {
+            *r = 206; *g = 82; *b = 108; return;
+        }
+        if (sh_contains_ci(id, "eye")) {
+            *r = 42; *g = 48; *b = 108; return;
+        }
+        if (sh_contains_ci(id, "hair")) {
+            *r = 82; *g = 98; *b = 212; return;
+        }
+        if (sh_contains_ci(id, "face") || sh_contains_ci(id, "head") || sh_contains_ci(id, "skin")) {
+            *r = 252; *g = 224; *b = 212; return;
+        }
+        if (sh_contains_ci(id, "body") || sh_contains_ci(id, "torso")) {
+            *r = 48; *g = 58; *b = 102; return;
+        }
+    }
+    static const uint8_t pal[6][3] = {
+        {116, 142, 232}, {238, 184, 168}, {94, 194, 178},
+        {214, 132, 198}, {236, 200, 120}, {122, 170, 224}
+    };
+    int k = (idx >= 0 ? idx : 0) % 6;
+    *r = pal[k][0]; *g = pal[k][1]; *b = pal[k][2];
+}
 
 int32_t syl_l2d_scene_new(void) {
     int slot = -1;
@@ -4535,11 +4887,105 @@ int32_t syl_l2d_free(int32_t lid) {
     if (lid <= 0 || lid > SYL_MAX_L2D_SCENES) return 0;
     ShL2dScene *sc = &g_l2d_scenes[lid - 1];
     if (!sc->in_use) return 0;
+    sh_cubism_unload(&sc->core);
     for (int i = 0; i < sc->nlayers; i++) free(sc->layers[i].bgra);
     free(sc->layers);
     memset(sc, 0, sizeof(*sc));
     g_syl_live_scenes--;
     return 0;
+}
+
+/* Returns: 1 if full 19-symbol Cubism Core loaded + MOC revived + model initialized,
+ *          0 if clean fallback (unloadable, incomplete ABI, or missing/invalid MOC),
+ *         -1 if invalid scene id or rejected SYLPHIRA_CUBISM_CORE_PATH / basename mismatch. */
+int32_t syl_l2d_cubism_load(int32_t lid, int32_t moc_path_h, int32_t req_core_h) {
+    if (lid <= 0 || lid > SYL_MAX_L2D_SCENES) return -1;
+    ShL2dScene *sc = &g_l2d_scenes[lid - 1];
+    if (!sc->in_use) return -1;
+    sh_cubism_unload(&sc->core);
+
+    char *req = sh_dup_cstr(req_core_h, NULL);
+    char *cfg = sh_cubism_validate_cfg(req);
+    free(req);
+    if (!cfg) return -1;
+
+    ShCsmLibHandle lib = sh_csm_dlopen(cfg);
+    free(cfg);
+    if (!lib) return 0;
+
+    if (!sh_cubism_resolve_all(lib, &sc->core)) {
+        sh_csm_dlclose(lib);
+        return 0;
+    }
+
+    char *moc_path = sh_dup_cstr(moc_path_h, NULL);
+    int ok = (moc_path && sh_cubism_init_model(&sc->core, moc_path));
+    free(moc_path);
+    if (!ok) {
+        sh_cubism_unload(&sc->core);
+        return 0;
+    }
+    return 1;
+}
+
+/* out_info_h (20 bytes = 5 i32): version, latest_moc_ver, moc_ver, param_count, drawable_count */
+int32_t syl_l2d_cubism_info(int32_t lid, int32_t out_info_h) {
+    if (lid <= 0 || lid > SYL_MAX_L2D_SCENES) return -1;
+    ShL2dScene *sc = &g_l2d_scenes[lid - 1];
+    if (!sc->in_use) return -1;
+    if (!sc->core.model_ready || !sc->core.model) {
+        if (out_info_h > 0 && r4_len(out_info_h) >= 20) {
+            for (int i = 0; i < 5; i++) (void)r4_set32(out_info_h, i, 0);
+        }
+        return 0;
+    }
+    if (out_info_h > 0 && r4_len(out_info_h) >= 20) {
+        int pcnt = sc->core.get_parameter_count(sc->core.model);
+        int dcnt = sc->core.get_drawable_count(sc->core.model);
+        (void)r4_set32(out_info_h, 0, (int32_t)sc->core.version);
+        (void)r4_set32(out_info_h, 1, (int32_t)sc->core.latest_moc_version);
+        (void)r4_set32(out_info_h, 2, (int32_t)sc->core.moc_version);
+        (void)r4_set32(out_info_h, 3, (int32_t)pcnt);
+        (void)r4_set32(out_info_h, 4, (int32_t)dcnt);
+    }
+    return 1;
+}
+
+int32_t syl_l2d_set_param(int32_t lid, int32_t id_h, int32_t val_bits) {
+    if (lid <= 0 || lid > SYL_MAX_L2D_SCENES) return -1;
+    ShL2dScene *sc = &g_l2d_scenes[lid - 1];
+    if (!sc->in_use) return -1;
+    if (!sc->core.model_ready || !sc->core.model) return 0;
+    char *id = sh_dup_cstr(id_h, NULL);
+    if (!id) return 0;
+    int updated = sh_cubism_set_param(&sc->core, id, sh_i2f(val_bits));
+    free(id);
+    if (updated) {
+        sc->core.update_model(sc->core.model);
+        return 1;
+    }
+    return 0;
+}
+
+/* out_xy_h (8 bytes = 2 f32 bit patterns): x, y */
+int32_t syl_l2d_get_vertex(int32_t lid, int32_t draw_idx, int32_t vert_idx, int32_t out_xy_h) {
+    if (lid <= 0 || lid > SYL_MAX_L2D_SCENES) return -1;
+    ShL2dScene *sc = &g_l2d_scenes[lid - 1];
+    if (!sc->in_use) return -1;
+    if (!sc->core.model_ready || !sc->core.model || draw_idx < 0 || vert_idx < 0) return 0;
+    if (out_xy_h <= 0 || r4_len(out_xy_h) < 8) return -1;
+    int dcnt = sc->core.get_drawable_count(sc->core.model);
+    if (draw_idx >= dcnt || dcnt > SH_CSM_MAX_DRAWABLES) return 0;
+    const int *vcounts = sc->core.get_drawable_vertex_counts(sc->core.model);
+    const ShCsmVector2 **vpos = sc->core.get_drawable_vertex_positions(sc->core.model);
+    if (!vcounts || !vpos || !vpos[draw_idx]) return 0;
+    int vcnt = vcounts[draw_idx];
+    if (vcnt <= 0 || vcnt > SH_CSM_MAX_VERTS_PER_DRAW || vert_idx >= vcnt) return 0;
+    ShCsmVector2 p = vpos[draw_idx][vert_idx];
+    if (!isfinite(p.X) || !isfinite(p.Y)) return 0;
+    (void)r4_set32(out_xy_h, 0, sh_f2i(p.X));
+    (void)r4_set32(out_xy_h, 1, sh_f2i(p.Y));
+    return 1;
 }
 
 int32_t syl_l2d_add_layer_png(int32_t lid, int32_t path_h) {
@@ -4599,6 +5045,108 @@ static void sh_draw_ellipse(uint8_t *buf, int w, int h, float cx, float cy, floa
     }
 }
 
+static void sh_l2d_draw_tri(
+    uint8_t *buf, int w, int h,
+    float x0, float y0, float x1, float y1, float x2, float y2,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a
+) {
+    if (a == 0) return;
+    float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!isfinite(area) || fabsf(area) < 1e-4f) return;
+    if (area < 0.0f) {
+        float tx = x1, ty = y1;
+        x1 = x2; y1 = y2;
+        x2 = tx; y2 = ty;
+    }
+    int min_x = (int)floorf(fminf(x0, fminf(x1, x2)));
+    int max_x = (int)ceilf(fmaxf(x0, fmaxf(x1, x2)));
+    int min_y = (int)floorf(fminf(y0, fminf(y1, y2)));
+    int max_y = (int)ceilf(fmaxf(y0, fmaxf(y1, y2)));
+    if (min_x < 0) min_x = 0;
+    if (max_x >= w) max_x = w - 1;
+    if (min_y < 0) min_y = 0;
+    if (max_y >= h) max_y = h - 1;
+    if (min_x > max_x || min_y > max_y) return;
+    uint8_t pb = sh_premul(b, a), pg = sh_premul(g, a), pr = sh_premul(r, a);
+    for (int y = min_y; y <= max_y; y++) {
+        float py = (float)y + 0.5f;
+        for (int x = min_x; x <= max_x; x++) {
+            float px = (float)x + 0.5f;
+            float e0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
+            float e1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+            float e2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2);
+            if (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f) {
+                sh_blend_px(buf + ((size_t)y * (size_t)w + (size_t)x) * 4U, pb, pg, pr, a);
+            }
+        }
+    }
+}
+
+static void sh_l2d_raster_cubism(ShCubismCore *c, uint8_t *buf, int w, int h, int framing) {
+    if (!c || !c->model_ready || !c->model) return;
+    int dcnt = c->get_drawable_count(c->model);
+    if (dcnt <= 0 || dcnt > SH_CSM_MAX_DRAWABLES) return;
+    const char **dids = c->get_drawable_ids(c->model);
+    const int *vcounts = c->get_drawable_vertex_counts(c->model);
+    const ShCsmVector2 **vpos = c->get_drawable_vertex_positions(c->model);
+    const int *icounts = c->get_drawable_index_counts(c->model);
+    const unsigned short **indices = c->get_drawable_indices(c->model);
+    const int *orders = c->get_drawable_render_orders(c->model);
+    const float *opacities = c->get_drawable_opacities(c->model);
+    if (!dids || !vcounts || !vpos || !icounts || !indices || !orders || !opacities) return;
+
+    ShCsmDrawOrder *sorted = (ShCsmDrawOrder *)malloc((size_t)dcnt * sizeof(ShCsmDrawOrder));
+    if (!sorted) return;
+    for (int i = 0; i < dcnt; i++) {
+        sorted[i].idx = i;
+        sorted[i].order = orders[i];
+    }
+    qsort(sorted, (size_t)dcnt, sizeof(ShCsmDrawOrder), sh_csm_order_cmp);
+
+    float scale = (framing == 2) ? 1.80f : (framing == 1) ? 1.35f : 1.00f;
+    float cy_frac = (framing == 2) ? 0.64f : (framing == 1) ? 0.56f : 0.50f;
+    float unit = (float)(w < h ? w : h) * 0.42f * scale;
+    float ox = (float)w * 0.5f;
+    float oy = (float)h * cy_frac;
+
+    for (int si = 0; si < dcnt; si++) {
+        int di = sorted[si].idx;
+        float op = opacities[di];
+        if (!isfinite(op) || op <= 0.0f) continue;
+        uint8_t a = (uint8_t)sh_clampf(op * 255.0f, 0.0f, 255.0f);
+        if (a == 0) continue;
+        int vcnt = vcounts[di];
+        int icnt = icounts[di];
+        const ShCsmVector2 *vp = vpos[di];
+        const unsigned short *ix = indices[di];
+        if (!vp || !ix || vcnt <= 0 || vcnt > SH_CSM_MAX_VERTS_PER_DRAW ||
+            icnt < 3 || icnt > SH_CSM_MAX_INDICES_PER_DRAW) {
+            continue;
+        }
+        uint8_t r = 0, g = 0, b = 0;
+        sh_l2d_drawable_color(dids[di], di, &r, &g, &b);
+        for (int ti = 0; ti + 2 < icnt; ti += 3) {
+            uint32_t i0 = (uint32_t)ix[ti];
+            uint32_t i1 = (uint32_t)ix[ti + 1];
+            uint32_t i2 = (uint32_t)ix[ti + 2];
+            if (i0 >= (uint32_t)vcnt || i1 >= (uint32_t)vcnt || i2 >= (uint32_t)vcnt) continue;
+            ShCsmVector2 p0 = vp[i0], p1 = vp[i1], p2 = vp[i2];
+            if (!isfinite(p0.X) || !isfinite(p0.Y) || !isfinite(p1.X) || !isfinite(p1.Y) ||
+                !isfinite(p2.X) || !isfinite(p2.Y)) {
+                continue;
+            }
+            sh_l2d_draw_tri(
+                buf, w, h,
+                ox + p0.X * unit, oy - p0.Y * unit,
+                ox + p1.X * unit, oy - p1.Y * unit,
+                ox + p2.X * unit, oy - p2.Y * unit,
+                r, g, b, a
+            );
+        }
+    }
+    free(sorted);
+}
+
 /* pose_h (6 floats): angle_x, angle_y, angle_z, mouth_open, eye_open, breath */
 int32_t syl_l2d_render(int32_t lid, int32_t out_bgra_h, int32_t w, int32_t h, int32_t framing, int32_t pose_h) {
     if (lid <= 0 || lid > SYL_MAX_L2D_SCENES || out_bgra_h <= 0 || w <= 0 || h <= 0) return -1;
@@ -4609,16 +5157,25 @@ int32_t syl_l2d_render(int32_t lid, int32_t out_bgra_h, int32_t w, int32_t h, in
     uint8_t *buf = (uint8_t *)calloc(1, need);
     if (!buf) return -1;
 
-    float ax = 0.0f, ay = 0.0f, mopen = 0.0f, eopen = 1.0f, breath = 0.0f;
-    if (pose_h > 0 && r4_len(pose_h) >= 24) {
+    int has_pose = (pose_h > 0 && r4_len(pose_h) >= 24);
+    float ax = 0.0f, ay = 0.0f, az = 0.0f, mopen = 0.0f, eopen = 1.0f, breath = 0.0f;
+    if (has_pose) {
         ax = sh_clampf(sh_i2f(r4_get32(pose_h, 0)), -30.0f, 30.0f);
         ay = sh_clampf(sh_i2f(r4_get32(pose_h, 1)), -30.0f, 30.0f);
+        az = sh_clampf(sh_i2f(r4_get32(pose_h, 2)), -30.0f, 30.0f);
         mopen = sh_clampf(sh_i2f(r4_get32(pose_h, 3)), 0.0f, 1.0f);
         eopen = sh_clampf(sh_i2f(r4_get32(pose_h, 4)), 0.0f, 1.0f);
         breath = sh_clampf(sh_i2f(r4_get32(pose_h, 5)), -1.0f, 1.0f);
     }
 
-    if (sc->nlayers > 0 && !sc->use_procedural) {
+    if (sc->core.model_ready && sc->core.model) {
+        if (has_pose) {
+            sh_cubism_apply_pose(&sc->core, ax, ay, az, mopen, eopen, breath);
+        } else {
+            sc->core.update_model(sc->core.model);
+        }
+        sh_l2d_raster_cubism(&sc->core, buf, w, h, framing);
+    } else if (sc->nlayers > 0 && !sc->use_procedural) {
         int offx = (int)(ax * 0.25f);
         int offy = (int)(-ay * 0.25f + breath * 1.5f);
         for (int li = 0; li < sc->nlayers; li++) {
