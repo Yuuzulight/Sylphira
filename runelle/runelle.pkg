@@ -1,9 +1,14 @@
-# Sylphira Avatar Renderer & Embed Protocol v1 Sidecar (Runelle 1.1.0)
+# Sylphira Avatar Renderer & Embed Protocol v1 Sidecar (Runelle 1.2.0)
 name = sylphira
 version = 1.1.0
 edition = 2026
-min_runelle = 1.1.0
+min_runelle = 1.2.0
+out = target/sylphira
 entry = src/main.runelle
+stdlib mem buf vec str hashmap path io audio_dsp shm_ring gui gpu
+runtime portable synergy gui cuda
+c_src runtime/sylphira_host_bridge.c
+ldflags -lm -ldl
 lib src/util.runelle
 lib src/json_raw.runelle
 lib src/lipsync.runelle
